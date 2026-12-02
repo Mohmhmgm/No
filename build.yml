@@ -10,10 +10,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Arrange files
         run: |
-          mkdir -p app/src/main/java/com/chess/lan
+          mkdir -p app/src/main/java/com/chess/lan app/src/main/res/drawable
           mv app-build.gradle.kts app/build.gradle.kts || true
           mv AndroidManifest.xml app/src/main/ || true
-          mv Chess.kt MainActivity.kt app/src/main/java/com/chess/lan/ || true
+          mv *.kt app/src/main/java/com/chess/lan/ || true
+          mv ic_launcher.xml app/src/main/res/drawable/ || true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
