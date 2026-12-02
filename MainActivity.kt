@@ -67,8 +67,6 @@ class BoardView(
     private var aT = 1f
     private var wShader: Shader? = null
     private var bShader: Shader? = null
-    private var wShadow: Shader? = null
-    private var bShadow: Shader? = null
     private val flip get() = mine == false
 
     // Theme colors
@@ -77,7 +75,7 @@ class BoardView(
     var showCoords = true
     var showLastMove = true
     var showLegalMoves = true
-    var pieceStyle = 0 // 0 = unicode, 1 = filled, 2 = outline
+    var pieceStyle = 0 
 
     private val light get() = lightColor
     private val dark get() = darkColor
@@ -96,8 +94,6 @@ class BoardView(
         val s = w / 8f
         wShader = LinearGradient(0f, s * 0.1f, 0f, s * 0.85f, 0xFFFFFFFF.toInt(), 0xFFD0D0D0.toInt(), Shader.TileMode.CLAMP)
         bShader = LinearGradient(0f, s * 0.1f, 0f, s * 0.85f, 0xFF5E5E5E.toInt(), 0xFF141414.toInt(), Shader.TileMode.CLAMP)
-        wShadow = RadialGradient(s / 2, s * 0.4f, s * 0.5f, 0x44FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP)
-        bShadow = RadialGradient(s / 2, s * 0.4f, s * 0.5f, 0x44000000, 0x00000000, Shader.TileMode.CLAMP)
     }
 
     fun play(m: Move, promo: Char = 'Q') {
@@ -191,7 +187,7 @@ class BoardView(
             if (isPromo) {
                 onPromotion(r, c) { promo ->
                     play(m, promo)
-                    onUserMove(m)
+                    onUserMove(Move(m.fr, m.fc, m.tr, m.tc, promo))
                 }
             } else {
                 play(m)
@@ -225,7 +221,6 @@ class MainActivity : Activity() {
     private var pieceStyle = 0
 
     private val themes = arrayOf(
-        // light, dark, accent
         intArrayOf(0xFFF0D9B5.toInt(), 0xFFB58863.toInt(), 0xFF81B64C.toInt()),
         intArrayOf(0xFFDEE3E6.toInt(), 0xFF8CA2AD.toInt(), 0xFF5D8AA8.toInt()),
         intArrayOf(0xFFEDEED1.toInt(), 0xFF779556.toInt(), 0xFF4A6B2A.toInt()),
@@ -239,7 +234,6 @@ class MainActivity : Activity() {
     private val GREEN = 0xFF81B64C.toInt()
     private val GRAY = 0xFF3C3A37.toInt()
     private val DIM = 0xFF9E9E9E.toInt()
-    private val RED = 0xFFE05A5A.toInt()
 
     private var toneGen: ToneGenerator? = null
 
@@ -326,11 +320,6 @@ class MainActivity : Activity() {
         orientation = LinearLayout.VERTICAL; setBackgroundColor(BG); setPadding(dp(16), dp(16), dp(16), dp(16))
     }
 
-    private fun scrollPage() = ScrollView(this).apply {
-        setBackgroundColor(BG)
-        addView(page())
-    }
-
     private fun ips() = try {
         NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
             .filter { it is Inet4Address && !it.isLoopbackAddress }.joinToString("\n") { it.hostAddress ?: "" }
@@ -361,7 +350,7 @@ class MainActivity : Activity() {
         val l = page().apply { gravity = Gravity.CENTER }
         l.addView(logo(80f))
         l.addView(label(t("الشطرنج LAN", "Chess LAN"), 28f, Color.WHITE, true).apply { setPadding(0, dp(8), 0, dp(8)) })
-        l.addView(label(t("نسخة محسّنة", "Enhanced Edition") + " v2.0", 15f, GREEN))
+        l.addView(label(t("نسخة محسّنة", "Enhanced Edition") + " v3.0", 15f, GREEN))
         l.addView(label(t(
             "لعبة شطرنج كاملة مع دعم:\n• اللعب المحلي\n• Wi-Fi وهوتسبوت\n• بلوتوث\n• ترقية البيادق\n• ثيمات وأشكال متعددة\n• إعدادات صوت واهتزاز",
             "Full chess game with:\n• Local play\n• Wi-Fi & Hotspot\n• Bluetooth\n• Pawn promotion\n• Multiple themes & styles\n• Sound & haptic settings"
@@ -396,7 +385,6 @@ class MainActivity : Activity() {
         l.addView(toggle(t("إظهار الإحداثيات", "Show coordinates"), coordShow) { coordShow = it })
         l.addView(toggle(t("إظهار النقلات المتاحة", "Show legal moves"), legalShow) { legalShow = it })
 
-        // Board theme picker
         l.addView(label(t("لون الرقعة", "Board theme"), 15f, DIM).apply { setPadding(0, dp(16), 0, dp(6)) })
         val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         themes.forEachIndexed { i, th ->
@@ -571,7 +559,6 @@ class MainActivity : Activity() {
         }
 
         fun showPromotion(r: Int, col: Int, cb: (Char) -> Unit) {
-            val white = g.whiteTurn
             val opts = arrayOf(
                 "\u265B\uFE0E" to 'Q', "\u265C\uFE0E" to 'R',
                 "\u265D\uFE0E" to 'B', "\u265E\uFE0E" to 'N'
@@ -620,5 +607,197 @@ class MainActivity : Activity() {
         ))
         setContentView(l)
         refresh()
+    }
+}
+
+// ==================== Chess Engine (Move & Game) ====================
+// تم دمج هذه الكلاسات هنا لضمان نجاح البناء في ملف واحد
+data class Move(
+    val fr: Int, val fc: Int, val tr: Int, val tc: Int,
+    val promo: Char = ' '
+)
+
+class Game {
+    val b = Array(8) { CharArray(8) { '.' } }
+    var whiteTurn = true
+    private var epR = -1
+    private var epC = -1
+    private var castleWK = true
+    private var castleWQ = true
+    private var castleBK = true
+    private var castleBQ = true
+
+    init {
+        val back = "rnbqkbnr"
+        for (c in 0..7) {
+            b[0][c] = back[c]
+            b[1][c] = 'p'
+            b[6][c] = 'P'
+            b[7][c] = back[c].uppercaseChar()
+        }
+    }
+
+    fun over(): Boolean {
+        val side = whiteTurn
+        return (!hasMoves(side) && inCheck(side)) || !hasMoves(side)
+    }
+
+    fun apply(m: Move, promo: Char = 'Q') {
+        val piece = b[m.fr][m.fc]
+        val isWhite = piece.isUpperCase()
+        val isPawn = piece.lowercaseChar() == 'p'
+
+        var finalPromo = m.promo
+        if (isPawn && (m.tr == 0 || m.tr == 7)) {
+            if (finalPromo == ' ' || finalPromo == '.') finalPromo = promo
+            if (finalPromo == ' ' || finalPromo == '.') finalPromo = 'Q'
+            val p = if (isWhite) finalPromo.uppercaseChar() else finalPromo.lowercaseChar()
+            b[m.tr][m.tc] = p
+        } else {
+            b[m.tr][m.tc] = piece
+        }
+        b[m.fr][m.fc] = '.'
+
+        if (piece.lowercaseChar() == 'k' && Math.abs(m.fc - m.tc) == 2) {
+            if (m.tc == 6) { b[m.tr][5] = b[m.tr][7]; b[m.tr][7] = '.' }
+            if (m.tc == 2) { b[m.tr][3] = b[m.tr][0]; b[m.tr][0] = '.' }
+        }
+
+        if (isPawn && m.fc != m.tc && b[m.tr][m.tc] == '.') {
+            b[m.fr][m.tc] = '.'
+        }
+
+        epR = -1; epC = -1
+        if (isPawn && Math.abs(m.tr - m.fr) == 2) {
+            epR = (m.fr + m.tr) / 2
+            epC = m.fc
+        }
+
+        if (piece == 'K') { castleWK = false; castleWQ = false }
+        if (piece == 'k') { castleBK = false; castleBQ = false }
+        if (m.fr == 7 && m.fc == 0) castleWQ = false
+        if (m.fr == 7 && m.fc == 7) castleWK = false
+        if (m.tr == 7 && m.tc == 0) castleWQ = false
+        if (m.tr == 7 && m.tc == 7) castleWK = false
+        if (m.fr == 0 && m.fc == 0) castleBQ = false
+        if (m.fr == 0 && m.fc == 7) castleBK = false
+        if (m.tr == 0 && m.tc == 0) castleBQ = false
+        if (m.tr == 0 && m.tc == 7) castleBK = false
+
+        whiteTurn = !whiteTurn
+    }
+
+    fun legal(r: Int, c: Int): List<Move> {
+        val p = b[r][c]
+        if (p == '.') return emptyList()
+        if (p.isUpperCase() != whiteTurn) return emptyList()
+        val res = ArrayList<Move>()
+        for (tr in 0..7) for (tc in 0..7) {
+            val target = b[tr][tc]
+            if (target != '.' && target.isUpperCase() == p.isUpperCase()) continue
+            if (isValidMove(r, c, tr, tc, p)) {
+                val save = b[tr][tc]
+                b[tr][tc] = p; b[r][c] = '.'
+                if (!inCheck(whiteTurn)) res.add(Move(r, c, tr, tc))
+                b[r][c] = p; b[tr][tc] = save
+            }
+        }
+        return res
+    }
+
+    private fun isValidMove(r: Int, c: Int, tr: Int, tc: Int, p: Char): Boolean {
+        if (r == tr && c == tc) return false
+        val dr = tr - r; val dc = tc - c
+        val absDr = Math.abs(dr); val absDc = Math.abs(dc)
+        val target = b[tr][tc]
+        val isWhite = p.isUpperCase()
+        val type = p.lowercaseChar()
+
+        when (type) {
+            'p' -> {
+                val dir = if (isWhite) -1 else 1
+                val startRow = if (isWhite) 6 else 1
+                if (dc == 0 && target == '.') {
+                    if (dr == dir) return true
+                    if (r == startRow && dr == 2 * dir && b[r + dir][c] == '.') return true
+                }
+                if (absDc == 1 && dr == dir) {
+                    if (target != '.' && target.isUpperCase() != isWhite) return true
+                    if (tr == epR && tc == epC) return true
+                }
+                return false
+            }
+            'n' -> return (absDr == 2 && absDc == 1) || (absDr == 1 && absDc == 2)
+            'b' -> {
+                if (absDr != absDc) return false
+                return isClear(r, c, tr, tc)
+            }
+            'r' -> {
+                if (dr != 0 && dc != 0) return false
+                return isClear(r, c, tr, tc)
+            }
+            'q' -> {
+                if (dr != 0 && dc != 0 && absDr != absDc) return false
+                return isClear(r, c, tr, tc)
+            }
+            'k' -> {
+                if (absDr <= 1 && absDc <= 1) return true
+                if (dr == 0 && absDc == 2) {
+                    if (isWhite && r == 7) {
+                        if (dc == 2 && castleWK && b[7][5] == '.' && b[7][6] == '.') return true
+                        if (dc == -2 && castleWQ && b[7][3] == '.' && b[7][2] == '.' && b[7][1] == '.') return true
+                    } else if (!isWhite && r == 0) {
+                        if (dc == 2 && castleBK && b[0][5] == '.' && b[0][6] == '.') return true
+                        if (dc == -2 && castleBQ && b[0][3] == '.' && b[0][2] == '.' && b[0][1] == '.') return true
+                    }
+                }
+                return false
+            }
+        }
+        return false
+    }
+
+    private fun isClear(r1: Int, c1: Int, r2: Int, c2: Int): Boolean {
+        val dr = Integer.signum(r2 - r1)
+        val dc = Integer.signum(c2 - c1)
+        var r = r1 + dr; var c = c1 + dc
+        while (r != r2 || c != c2) {
+            if (b[r][c] != '.') return false
+            r += dr; c += dc
+        }
+        return true
+    }
+
+    fun inCheck(white: Boolean): Boolean {
+        var kr = -1; var kc = -1
+        val k = if (white) 'K' else 'k'
+        for (r in 0..7) for (c in 0..7) if (b[r][c] == k) { kr = r; kc = c }
+        if (kr == -1) return false
+        for (r in 0..7) for (c in 0..7) {
+            val p = b[r][c]
+            if (p != '.' && p.isUpperCase() != white) {
+                if (isValidMove(r, c, kr, kc, p)) return true
+            }
+        }
+        return false
+    }
+
+    fun hasMoves(white: Boolean): Boolean {
+        for (r in 0..7) for (c in 0..7) {
+            val p = b[r][c]
+            if (p != '.' && p.isUpperCase() == white) {
+                for (tr in 0..7) for (tc in 0..7) {
+                    if (isValidMove(r, c, tr, tc, p)) {
+                        val save = b[tr][tc]
+                        val saveFr = b[r][c]
+                        b[tr][tc] = p; b[r][c] = '.'
+                        val ok = !inCheck(white)
+                        b[r][c] = saveFr; b[tr][tc] = save
+                        if (ok) return true
+                    }
+                }
+            }
+        }
+        return false
     }
 }
