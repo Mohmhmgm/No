@@ -1,0 +1,29 @@
+name: Build APK
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Arrange files
+        run: |
+          mkdir -p app/src/main/java/com/chess/lan app/src/main/res/drawable
+          mv app-build.gradle.kts app/build.gradle.kts || true
+          mv AndroidManifest.xml app/src/main/ || true
+          mv *.kt app/src/main/java/com/chess/lan/ || true
+          mv ic_launcher.xml app/src/main/res/drawable/ || true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChessLAN-apk
+          path: app/build/outputs/apk/debug/*.apk
