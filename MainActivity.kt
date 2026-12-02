@@ -9,7 +9,6 @@ import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
@@ -81,7 +80,7 @@ class Conn(private val sock: Closeable, inp: InputStream, out: OutputStream) {
 
 // ==================== Board View ====================
 class BoardView(
-    ctx: Context,
+    ctx: android.content.Context,
     private val g: Game,
     private val mine: Boolean?,
     private val onUserMove: (Move) -> Unit,
@@ -109,7 +108,7 @@ class BoardView(
     var showCoords = true
     var showLastMove = true
     var showLegalMoves = true
-    var pieceStyle = 0 // 0: Classic 3D, 1: Modern Vector, 2: Royal Gold-Trim
+    var pieceStyle = 1 // 0: Classic 3D, 1: Modern Vector, 2: Royal Gold-Trim
 
     private fun glyph(ch: Char) = when (ch.lowercaseChar()) {
         'k' -> "\u265A"; 'q' -> "\u265B"; 'r' -> "\u265C"
@@ -166,27 +165,22 @@ class BoardView(
         c.translate(x, y)
 
         if (pieceStyle == 1) {
-            // Modern Custom Vector Style
             drawModernVectorPiece(c, ch, s, white)
         } else {
-            // Classic 3D (0) & Royal Gold Trim (2)
             val t = glyph(ch)
             p.textAlign = Paint.Align.CENTER
             p.textSize = s * 0.84f
             p.typeface = Typeface.DEFAULT
 
-            // Drop Shadow
             p.style = Paint.Style.FILL
             p.shader = null
             p.color = 0x66000000
             c.drawText(t, s / 2 + s * 0.03f, s * 0.79f + s * 0.04f, p)
 
-            // Main Body Fill
             p.shader = if (white) wShader else bShader
             p.color = Color.WHITE
             c.drawText(t, s / 2, s * 0.79f, p)
 
-            // Stroke / Trim
             p.shader = if (pieceStyle == 2) goldShader else null
             p.style = Paint.Style.STROKE
             p.strokeWidth = if (pieceStyle == 2) s * 0.045f else s * 0.032f
@@ -205,12 +199,10 @@ class BoardView(
         val strokeCol = if (white) 0xFF232323.toInt() else 0xFFE0E0E0.toInt()
         val accentCol = if (white) 0xFFD4AF37.toInt() else 0xFF81B64C.toInt()
 
-        // Shadow
         p.style = Paint.Style.FILL
         p.color = 0x44000000
         c.drawOval(RectF(s * 0.22f, s * 0.80f, s * 0.78f, s * 0.90f), p)
 
-        // Base Pedestal
         val basePath = Path().apply {
             moveTo(s * 0.24f, s * 0.84f)
             lineTo(s * 0.76f, s * 0.84f)
@@ -283,7 +275,6 @@ class BoardView(
                 bodyPath.lineTo(s * 0.74f, s * 0.34f)
                 bodyPath.lineTo(s * 0.70f, s * 0.73f)
                 bodyPath.close()
-                // Cross on top
                 bodyPath.addRect(cx - s * 0.035f, s * 0.10f, cx + s * 0.035f, s * 0.27f, Path.Direction.CW)
                 bodyPath.addRect(cx - s * 0.10f, s * 0.15f, cx + s * 0.10f, s * 0.21f, Path.Direction.CW)
             }
@@ -301,7 +292,6 @@ class BoardView(
         c.drawPath(bodyPath, p)
         c.drawPath(basePath, p)
 
-        // Accent stripe on base
         p.style = Paint.Style.FILL
         p.color = accentCol
         c.drawRect(s * 0.31f, s * 0.75f, s * 0.69f, s * 0.78f, p)
@@ -401,9 +391,9 @@ class BoardView(
             val movingPiece = g.b[m.fr][m.fc]
             val isPromo = movingPiece.lowercaseChar() == 'p' && (m.tr == 0 || m.tr == 7)
             if (isPromo) {
-                onPromotion(movingPiece.isUpperCase()) { promo ->
-                    val finalMove = Move(m.fr, m.fc, m.tr, m.tc, promo)
-                    play(finalMove, promo)
+                onPromotion(movingPiece.isUpperCase()) { chosenPromo ->
+                    val finalMove = Move(m.fr, m.fc, m.tr, m.tc, chosenPromo)
+                    play(finalMove, chosenPromo)
                     onUserMove(finalMove)
                 }
             } else {
@@ -439,19 +429,18 @@ class MainActivity : Activity() {
     private var coordShow = true
     private var legalShow = true
     private var boardTheme = 0
-    private var pieceStyle = 1 // Default to High-Res Modern Vector
-    private var timeMinutes = 10 // 0 = Unlimited, 3, 5, 10, 15
+    private var pieceStyle = 1
+    private var timeMinutes = 10
 
-    // 8 Rich Board Themes (Light, Dark, Accent)
     private val themes = arrayOf(
-        intArrayOf(0xFFF0D9B5.toInt(), 0xFFB58863.toInt(), 0xFF81B64C.toInt()), // 0: Classic Wood
-        intArrayOf(0xFFEDEED1.toInt(), 0xFF779556.toInt(), 0xFF4A6B2A.toInt()), // 1: Tournament Green
-        intArrayOf(0xFFDEE3E6.toInt(), 0xFF8CA2AD.toInt(), 0xFF5D8AA8.toInt()), // 2: Ice Blue
-        intArrayOf(0xFFE8E8E8.toInt(), 0xFF4D4D4D.toInt(), 0xFF81B64C.toInt()), // 3: Monochrome Marble
-        intArrayOf(0xFF3C3F41.toInt(), 0xFF232526.toInt(), 0xFF00E676.toInt()), // 4: Dark Obsidian
-        intArrayOf(0xFFE6DAF0.toInt(), 0xFF8866A8.toInt(), 0xFFAB47BC.toInt()), // 5: Royal Amethyst
-        intArrayOf(0xFFF7E4C6.toInt(), 0xFFC87D55.toInt(), 0xFFE65100.toInt()), // 6: Desert Terracotta
-        intArrayOf(0xFFD5E8E4.toInt(), 0xFF49847B.toInt(), 0xFF26A69A.toInt())  // 7: Emerald Sea
+        intArrayOf(0xFFF0D9B5.toInt(), 0xFFB58863.toInt(), 0xFF81B64C.toInt()),
+        intArrayOf(0xFFEDEED1.toInt(), 0xFF779556.toInt(), 0xFF4A6B2A.toInt()),
+        intArrayOf(0xFFDEE3E6.toInt(), 0xFF8CA2AD.toInt(), 0xFF5D8AA8.toInt()),
+        intArrayOf(0xFFE8E8E8.toInt(), 0xFF4D4D4D.toInt(), 0xFF81B64C.toInt()),
+        intArrayOf(0xFF3C3F41.toInt(), 0xFF232526.toInt(), 0xFF00E676.toInt()),
+        intArrayOf(0xFFE6DAF0.toInt(), 0xFF8866A8.toInt(), 0xFFAB47BC.toInt()),
+        intArrayOf(0xFFF7E4C6.toInt(), 0xFFC87D55.toInt(), 0xFFE65100.toInt()),
+        intArrayOf(0xFFD5E8E4.toInt(), 0xFF49847B.toInt(), 0xFF26A69A.toInt())
     )
 
     private val BG = 0xFF141311.toInt()
@@ -613,10 +602,8 @@ class MainActivity : Activity() {
             setPadding(0, dp(4), 0, dp(22))
         })
 
-        // Local Play Card
         l.addView(row(btn(t("⚔️ لعب محلي (لاعبان)", "⚔️ Local Play (2P)"), GREEN) { startGame(null, null) }))
 
-        // Hotspot & Wi-Fi Section
         val netCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
@@ -634,7 +621,6 @@ class MainActivity : Activity() {
         ))
         l.addView(netCard)
 
-        // Bluetooth Section
         val btCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
@@ -652,7 +638,6 @@ class MainActivity : Activity() {
         ))
         l.addView(btCard)
 
-        // Settings & About
         l.addView(row(
             btn(t("⚙️ الإعدادات والثيمات", "⚙️ Settings & Themes"), GOLD) { settings() },
             btn(t("ℹ️ حول", "ℹ️ About"), GRAY) { about() }
@@ -706,7 +691,6 @@ class MainActivity : Activity() {
         l.addView(toggle(t("🔢 إظهار إحداثيات الرقعة", "🔢 Show Coordinates"), coordShow) { coordShow = it })
         l.addView(toggle(t("🟢 إظهار النقلات القانونية", "🟢 Show Legal Moves"), legalShow) { legalShow = it })
 
-        // Time Control Setting
         l.addView(label(t("⏱️ وقت المباراة (لكل لاعب)", "⏱️ Match Time (Per Player)"), 14f, DIM).apply { setPadding(0, dp(14), 0, dp(6)) })
         val times = listOf(0 to t("مفتوح", "Unlimited"), 3 to "3m", 5 to "5m", 10 to "10m", 15 to "15m")
         val timeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -717,7 +701,6 @@ class MainActivity : Activity() {
         }
         l.addView(timeRow)
 
-        // Piece Style Setting
         l.addView(label(t("♟️ شكل وتصميم القطع", "♟️ Piece Design Style"), 14f, DIM).apply { setPadding(0, dp(14), 0, dp(6)) })
         l.addView(row(
             smallBtn(t("عصري عالي الدقة", "Vector HD"), if (pieceStyle == 1) GREEN else GRAY) { pieceStyle = 1; savePrefs(); settings() },
@@ -725,7 +708,6 @@ class MainActivity : Activity() {
             smallBtn(t("ملكي ذهبي", "Royal Gold"), if (pieceStyle == 2) GREEN else GRAY) { pieceStyle = 2; savePrefs(); settings() }
         ))
 
-        // Board Theme Setting (2 rows of 4)
         l.addView(label(t("🎨 ثيمات الرقعة (8 ألوان)", "🎨 Board Themes (8 Colors)"), 14f, DIM).apply { setPadding(0, dp(14), 0, dp(6)) })
         for (rowIdx in 0..1) {
             val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
@@ -818,7 +800,6 @@ class MainActivity : Activity() {
         })
         box.addView(et)
 
-        // Quick Hotspot Preset Buttons
         val presets = row(
             smallBtn("192.168.43.1", GRAY) { et.setText("192.168.43.1") },
             smallBtn("192.168.137.1", GRAY) { et.setText("192.168.137.1") }
@@ -1050,7 +1031,6 @@ class MainActivity : Activity() {
             }
         }
 
-        // Visual Pawn Promotion Selector Dialog
         fun showPromotionDialog(isWhite: Boolean, cb: (Char) -> Unit) {
             val choices = listOf(
                 Triple('Q', if (isWhite) "\u2655\uFE0E" else "\u265B\uFE0E", t("ملكة", "Queen")),
@@ -1122,7 +1102,6 @@ class MainActivity : Activity() {
             pieceStyle = this@MainActivity.pieceStyle
         }
 
-        // Start Chess Clock if enabled
         if (timeMinutes > 0) {
             timerRunnable = object : Runnable {
                 override fun run() {
@@ -1153,15 +1132,19 @@ class MainActivity : Activity() {
             timerHandler.postDelayed(timerRunnable!!, 1000)
         }
 
-        // Network Listener
+        // Network Listener (Fixed promo reference)
         c?.listen({ line ->
-            val p = line.split(" ")
-            if (p.isEmpty()) return@listen
+            val parts = line.trim().split(" ")
+            if (parts.isEmpty()) return@listen
             ui {
-                when (p[0]) {
-                    "M" -> if (p.size >= 5) {
-                        val promo = if (p.size >= 6 && p[5].isNotEmpty()) p[5][0] else 'Q'
-                        bv.play(Move(p[1].toInt(), p[2].toInt(), p[3].toInt(), p[4].toInt(), promo), promo)
+                when (parts[0]) {
+                    "M" -> if (parts.size >= 5) {
+                        val fr = parts[1].toIntOrNull() ?: return@ui
+                        val fc = parts[2].toIntOrNull() ?: return@ui
+                        val tr = parts[3].toIntOrNull() ?: return@ui
+                        val tc = parts[4].toIntOrNull() ?: return@ui
+                        val promotionPiece: Char = if (parts.size >= 6 && parts[5].isNotEmpty()) parts[5][0] else 'Q'
+                        bv.play(Move(fr, fc, tr, tc, promotionPiece), promotionPiece)
                         beep(ToneGenerator.TONE_PROP_BEEP2)
                         buzz()
                         refresh()
@@ -1203,289 +1186,6 @@ class MainActivity : Activity() {
         l.addView(bar(botName, botCap, botClock), lp())
         l.addView(st, lp())
 
-        // Action Buttons Row
         l.addView(row(
             smallBtn(t("🏠 القائمة", "🏠 Menu"), GRAY) { menu() },
-            smallBtn(t("🔄 قلب", "🔄 Flip"), GRAY) {
-                manualFlipped = !manualFlipped
-                bv.manualFlip = manualFlipped
-                bv.invalidate()
-                refresh()
-            },
-            smallBtn(t("↩️ تراجع", "↩️ Undo"), BLUE) {
-                if (g.undo()) {
-                    c?.send("UNDO")
-                    bv.resetState()
-                    refresh()
-                } else {
-                    toast(t("لا توجد نقلات للتراجع", "Nothing to undo"))
-                }
-            },
-            smallBtn(t("🏳️ استسلام", "🏳️ Resign"), 0xFFB91C1C.toInt()) {
-                AlertDialog.Builder(this)
-                    .setMessage(t("هل أنت متأكد من الاستسلام؟", "Are you sure you want to resign?"))
-                    .setPositiveButton(t("نعم", "Yes")) { _, _ ->
-                        c?.send("RESIGN")
-                        endGameDialog(t("🏳️ لقد استسلمت", "🏳️ You resigned"))
-                    }
-                    .setNegativeButton(t("لا", "No"), null)
-                    .show()
-            }
-        ))
-
-        setContentView(l)
-        refresh()
-    }
-}
-
-// ==================== Chess Engine (Move, History & Game) ====================
-data class Move(
-    val fr: Int, val fc: Int, val tr: Int, val tc: Int,
-    val promo: Char = ' '
-)
-
-data class BoardSnapshot(
-    val board: Array<CharArray>,
-    val whiteTurn: Boolean,
-    val epR: Int,
-    val epC: Int,
-    val castleWK: Boolean,
-    val castleWQ: Boolean,
-    val castleBK: Boolean,
-    val castleBQ: Boolean,
-    val move: Move,
-    val notation: String
-)
-
-class Game {
-    val b = Array(8) { CharArray(8) { '.' } }
-    var whiteTurn = true
-    private var epR = -1
-    private var epC = -1
-    private var castleWK = true
-    private var castleWQ = true
-    private var castleBK = true
-    private var castleBQ = true
-    val history = ArrayList<BoardSnapshot>()
-
-    init {
-        val back = "rnbqkbnr"
-        for (c in 0..7) {
-            b[0][c] = back[c]
-            b[1][c] = 'p'
-            b[6][c] = 'P'
-            b[7][c] = back[c].uppercaseChar()
-        }
-    }
-
-    fun over(): Boolean = !hasMoves(whiteTurn)
-
-    fun undo(): Boolean {
-        if (history.isEmpty()) return false
-        val snap = history.removeAt(history.size - 1)
-        for (r in 0..7) b[r] = snap.board[r].copyOf()
-        whiteTurn = snap.whiteTurn
-        epR = snap.epR
-        epC = snap.epC
-        castleWK = snap.castleWK
-        castleWQ = snap.castleWQ
-        castleBK = snap.castleBK
-        castleBQ = snap.castleBQ
-        return true
-    }
-
-    fun apply(m: Move, promo: Char = 'Q') {
-        val boardCopy = Array(8) { b[it].copyOf() }
-        val piece = b[m.fr][m.fc]
-        val captured = b[m.tr][m.tc]
-        val isWhite = piece.isUpperCase()
-        val isPawn = piece.lowercaseChar() == 'p'
-
-        // Build algebraic notation
-        val pChar = if (isPawn) "" else piece.uppercaseChar().toString()
-        val capChar = if (captured != '.' || (isPawn && m.fc != m.tc)) "x" else ""
-        val destSq = "${'a' + m.tc}${8 - m.tr}"
-        var note = "$pChar$capChar$destSq"
-
-        // 1. Handle En Passant capture BEFORE moving piece
-        if (isPawn && m.fc != m.tc && captured == '.') {
-            b[m.fr][m.tc] = '.'
-        }
-
-        // 2. Move piece & handle Pawn Promotion
-        var finalPromo = m.promo
-        if (isPawn && (m.tr == 0 || m.tr == 7)) {
-            if (finalPromo == ' ' || finalPromo == '.') finalPromo = promo
-            if (finalPromo == ' ' || finalPromo == '.') finalPromo = 'Q'
-            val p = if (isWhite) finalPromo.uppercaseChar() else finalPromo.lowercaseChar()
-            b[m.tr][m.tc] = p
-            note += "=${finalPromo.uppercaseChar()}"
-        } else {
-            b[m.tr][m.tc] = piece
-        }
-        b[m.fr][m.fc] = '.'
-
-        // 3. Handle Castling Rook Movement
-        if (piece.lowercaseChar() == 'k' && abs(m.fc - m.tc) == 2) {
-            if (m.tc == 6) {
-                b[m.tr][5] = b[m.tr][7]
-                b[m.tr][7] = '.'
-                note = "O-O"
-            }
-            if (m.tc == 2) {
-                b[m.tr][3] = b[m.tr][0]
-                b[m.tr][0] = '.'
-                note = "O-O-O"
-            }
-        }
-
-        history.add(
-            BoardSnapshot(
-                boardCopy, whiteTurn, epR, epC,
-                castleWK, castleWQ, castleBK, castleBQ, m, note
-            )
-        )
-
-        // 4. Update En Passant target square
-        epR = -1
-        epC = -1
-        if (isPawn && abs(m.tr - m.fr) == 2) {
-            epR = (m.fr + m.tr) / 2
-            epC = m.fc
-        }
-
-        // 5. Update Castling Rights
-        if (piece == 'K') { castleWK = false; castleWQ = false }
-        if (piece == 'k') { castleBK = false; castleBQ = false }
-        if ((m.fr == 7 && m.fc == 0) || (m.tr == 7 && m.tc == 0)) castleWQ = false
-        if ((m.fr == 7 && m.fc == 7) || (m.tr == 7 && m.tc == 7)) castleWK = false
-        if ((m.fr == 0 && m.fc == 0) || (m.tr == 0 && m.tc == 0)) castleBQ = false
-        if ((m.fr == 0 && m.fc == 7) || (m.tr == 0 && m.tc == 7)) castleBK = false
-
-        whiteTurn = !whiteTurn
-    }
-
-    fun legal(r: Int, c: Int): List<Move> {
-        val p = b[r][c]
-        if (p == '.' || p.isUpperCase() != whiteTurn) return emptyList()
-        val res = ArrayList<Move>()
-        for (tr in 0..7) for (tc in 0..7) {
-            val target = b[tr][tc]
-            if (target != '.' && target.isUpperCase() == p.isUpperCase()) continue
-            if (isValidMove(r, c, tr, tc, p)) {
-                val saveTarget = b[tr][tc]
-                var saveEp = '.'
-                if (p.lowercaseChar() == 'p' && c != tc && saveTarget == '.') {
-                    saveEp = b[r][tc]
-                    b[r][tc] = '.'
-                }
-                b[tr][tc] = p
-                b[r][c] = '.'
-
-                if (!inCheck(whiteTurn)) {
-                    res.add(Move(r, c, tr, tc))
-                }
-
-                b[r][c] = p
-                b[tr][tc] = saveTarget
-                if (saveEp != '.') b[r][tc] = saveEp
-            }
-        }
-        return res
-    }
-
-    private fun isValidMove(r: Int, c: Int, tr: Int, tc: Int, p: Char, checkAttacksOnly: Boolean = false): Boolean {
-        if (r == tr && c == tc) return false
-        val dr = tr - r
-        val dc = tc - c
-        val absDr = abs(dr)
-        val absDc = abs(dc)
-        val target = b[tr][tc]
-        val isWhite = p.isUpperCase()
-        val type = p.lowercaseChar()
-
-        when (type) {
-            'p' -> {
-                val dir = if (isWhite) -1 else 1
-                val startRow = if (isWhite) 6 else 1
-                if (!checkAttacksOnly && dc == 0 && target == '.') {
-                    if (dr == dir) return true
-                    if (r == startRow && dr == 2 * dir && b[r + dir][c] == '.') return true
-                }
-                if (absDc == 1 && dr == dir) {
-                    if (checkAttacksOnly) return true
-                    if (target != '.' && target.isUpperCase() != isWhite) return true
-                    if (tr == epR && tc == epC) return true
-                }
-                return false
-            }
-            'n' -> return (absDr == 2 && absDc == 1) || (absDr == 1 && absDc == 2)
-            'b' -> return absDr == absDc && isClear(r, c, tr, tc)
-            'r' -> return (dr == 0 || dc == 0) && isClear(r, c, tr, tc)
-            'q' -> return (dr == 0 || dc == 0 || absDr == absDc) && isClear(r, c, tr, tc)
-            'k' -> {
-                if (absDr <= 1 && absDc <= 1) return true
-                if (!checkAttacksOnly && dr == 0 && absDc == 2 && !inCheck(isWhite)) {
-                    if (isWhite && r == 7) {
-                        if (dc == 2 && castleWK && b[7][5] == '.' && b[7][6] == '.' &&
-                            !isSquareAttacked(7, 5, false) && !isSquareAttacked(7, 6, false)) return true
-                        if (dc == -2 && castleWQ && b[7][3] == '.' && b[7][2] == '.' && b[7][1] == '.' &&
-                            !isSquareAttacked(7, 3, false) && !isSquareAttacked(7, 2, false)) return true
-                    } else if (!isWhite && r == 0) {
-                        if (dc == 2 && castleBK && b[0][5] == '.' && b[0][6] == '.' &&
-                            !isSquareAttacked(0, 5, true) && !isSquareAttacked(0, 6, true)) return true
-                        if (dc == -2 && castleBQ && b[0][3] == '.' && b[0][2] == '.' && b[0][1] == '.' &&
-                            !isSquareAttacked(0, 3, true) && !isSquareAttacked(0, 2, true)) return true
-                    }
-                }
-                return false
-            }
-        }
-        return false
-    }
-
-    private fun isClear(r1: Int, c1: Int, r2: Int, c2: Int): Boolean {
-        val dr = Integer.signum(r2 - r1)
-        val dc = Integer.signum(c2 - c1)
-        var r = r1 + dr
-        var c = c1 + dc
-        while (r != r2 || c != c2) {
-            if (b[r][c] != '.') return false
-            r += dr
-            c += dc
-        }
-        return true
-    }
-
-    private fun isSquareAttacked(sqR: Int, sqC: Int, byWhite: Boolean): Boolean {
-        for (r in 0..7) for (c in 0..7) {
-            val p = b[r][c]
-            if (p != '.' && p.isUpperCase() == byWhite) {
-                if (isValidMove(r, c, sqR, sqC, p, checkAttacksOnly = true)) return true
-            }
-        }
-        return false
-    }
-
-    fun inCheck(white: Boolean): Boolean {
-        var kr = -1
-        var kc = -1
-        val k = if (white) 'K' else 'k'
-        for (r in 0..7) for (c in 0..7) if (b[r][c] == k) {
-            kr = r
-            kc = c
-        }
-        if (kr == -1) return false
-        return isSquareAttacked(kr, kc, !white)
-    }
-
-    fun hasMoves(white: Boolean): Boolean {
-        for (r in 0..7) for (c in 0..7) {
-            val p = b[r][c]
-            if (p != '.' && p.isUpperCase() == white) {
-                if (legal(r, c).isNotEmpty()) return true
-            }
-        }
-        return false
-    }
-}
+            smallBtn(t("
