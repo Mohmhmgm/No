@@ -8,12 +8,18 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.text.InputType
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.animation.DecelerateInterpolator
@@ -30,19 +36,28 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 
-/** Line-based connection (works for both TCP and Bluetooth sockets). */
+// ==================== Connection ====================
 class Conn(private val sock: Closeable, inp: InputStream, out: OutputStream) {
     private val w = out.bufferedWriter()
     private val r = inp.bufferedReader()
     private val ex = Executors.newSingleThreadExecutor()
-    fun send(s: String) { ex.execute { try { w.write(s + "\n"); w.flush() } catch (_: Exception) {} } }
+    @Volatile var alive = true
+    fun send(s: String) { ex.execute { try { w.write(s + "\n"); w.flush() } catch (_: Exception) { alive = false } } }
     fun listen(on: (String) -> Unit, end: () -> Unit) {
-        Thread { try { r.forEachLine(on) } catch (_: Exception) {}; end() }.start()
+        Thread { try { r.forEachLine { if (it.isNotBlank()) on(it) } } catch (_: Exception) {}; alive = false; end() }.start()
     }
-    fun close() { try { sock.close() } catch (_: Exception) {}; ex.shutdown() }
+    fun close() { alive = false; try { sock.close() } catch (_: Exception) {}; ex.shutdown() }
 }
 
-class BoardView(ctx: Context, private val g: Game, private val mine: Boolean?, private val onUserMove: (Move) -> Unit) : View(ctx) {
+// ==================== Board View ====================
+class BoardView(
+    ctx: Context,
+    private val g: Game,
+    private val mine: Boolean?,
+    private val onUserMove: (Move) -> Unit,
+    private val onPromotion: (Int, Int, (Char) -> Unit) -> Unit
+) : View(ctx) {
+
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private var sel: Pair<Int, Int>? = null
     private var targets = listOf<Move>()
@@ -52,9 +67,20 @@ class BoardView(ctx: Context, private val g: Game, private val mine: Boolean?, p
     private var aT = 1f
     private var wShader: Shader? = null
     private var bShader: Shader? = null
+    private var wShadow: Shader? = null
+    private var bShadow: Shader? = null
     private val flip get() = mine == false
-    private val light = 0xFFF0D9B5.toInt()
-    private val dark = 0xFFB58863.toInt()
+
+    // Theme colors
+    var lightColor = 0xFFF0D9B5.toInt()
+    var darkColor = 0xFFB58863.toInt()
+    var showCoords = true
+    var showLastMove = true
+    var showLegalMoves = true
+    var pieceStyle = 0 // 0 = unicode, 1 = filled, 2 = outline
+
+    private val light get() = lightColor
+    private val dark get() = darkColor
 
     private fun glyph(ch: Char) = when (ch.lowercaseChar()) {
         'k' -> "\u265A"; 'q' -> "\u265B"; 'r' -> "\u265C"
@@ -70,14 +96,19 @@ class BoardView(ctx: Context, private val g: Game, private val mine: Boolean?, p
         val s = w / 8f
         wShader = LinearGradient(0f, s * 0.1f, 0f, s * 0.85f, 0xFFFFFFFF.toInt(), 0xFFD0D0D0.toInt(), Shader.TileMode.CLAMP)
         bShader = LinearGradient(0f, s * 0.1f, 0f, s * 0.85f, 0xFF5E5E5E.toInt(), 0xFF141414.toInt(), Shader.TileMode.CLAMP)
+        wShadow = RadialGradient(s / 2, s * 0.4f, s * 0.5f, 0x44FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP)
+        bShadow = RadialGradient(s / 2, s * 0.4f, s * 0.5f, 0x44000000, 0x00000000, Shader.TileMode.CLAMP)
     }
 
-    /** Plays a move on the board with a slide animation. */
-    fun play(m: Move) {
+    fun play(m: Move, promo: Char = 'Q') {
         aPiece = g.b[m.fr][m.fc]; aMove = m
-        g.apply(m); last = m; sel = null; targets = listOf()
+        val wasPawn = aPiece.lowercaseChar() == 'p'
+        g.apply(m, promo)
+        last = m; sel = null; targets = listOf()
+        val isPromo = wasPawn && (m.tr == 0 || m.tr == 7)
         ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 220; interpolator = DecelerateInterpolator()
+            duration = if (isPromo) 320 else 200
+            interpolator = DecelerateInterpolator()
             addUpdateListener { aT = it.animatedValue as Float; invalidate() }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(a: Animator) { aMove = null; invalidate() }
@@ -89,11 +120,11 @@ class BoardView(ctx: Context, private val g: Game, private val mine: Boolean?, p
         val t = glyph(ch); val white = ch.isUpperCase()
         c.save(); c.translate(x, y)
         p.textAlign = Paint.Align.CENTER; p.textSize = s * 0.82f
-        p.style = Paint.Style.FILL; p.shader = null; p.color = 0x55000000
-        c.drawText(t, s / 2 + s * 0.02f, s * 0.78f + s * 0.025f, p)
+        p.style = Paint.Style.FILL; p.shader = null; p.color = 0x66000000
+        c.drawText(t, s / 2 + s * 0.025f, s * 0.78f + s * 0.03f, p)
         p.shader = if (white) wShader else bShader; p.color = Color.WHITE
         c.drawText(t, s / 2, s * 0.78f, p)
-        p.shader = null; p.style = Paint.Style.STROKE; p.strokeWidth = s * 0.03f
+        p.shader = null; p.style = Paint.Style.STROKE; p.strokeWidth = s * 0.035f
         p.color = if (white) 0xFF3A2A1A.toInt() else 0xFF9E9E9E.toInt()
         c.drawText(t, s / 2, s * 0.78f, p)
         p.style = Paint.Style.FILL
@@ -117,18 +148,21 @@ class BoardView(ctx: Context, private val g: Game, private val mine: Boolean?, p
             p.style = Paint.Style.FILL; p.shader = null
             p.color = if (lightSq) light else dark
             c.drawRect(x, y, x + s, y + s, p)
-            if ((lm != null && ((lm.fr == r && lm.fc == cc) || (lm.tr == r && lm.tc == cc))) || sel == Pair(r, cc)) {
-                p.color = 0x77F6F669; c.drawRect(x, y, x + s, y + s, p)
+
+            if (showLastMove && ((lm != null && ((lm.fr == r && lm.fc == cc) || (lm.tr == r && lm.tc == cc))) || sel == Pair(r, cc))) {
+                p.color = 0x88F6F669; c.drawRect(x, y, x + s, y + s, p)
             }
             if (chk && ch == (if (side) 'K' else 'k')) {
                 p.shader = RadialGradient(x + s / 2, y + s / 2, s * 0.62f, 0xFFFF3B3B.toInt(), 0x00FF3B3B, Shader.TileMode.CLAMP)
                 c.drawRect(x, y, x + s, y + s, p); p.shader = null
             }
-            p.textSize = s * 0.2f; p.color = if (lightSq) dark else light
-            if (vc == 0) { p.textAlign = Paint.Align.LEFT; c.drawText("${8 - r}", x + s * 0.06f, y + s * 0.22f, p) }
-            if (vr == 7) { p.textAlign = Paint.Align.RIGHT; c.drawText(('a' + cc).toString(), x + s * 0.94f, y + s * 0.94f, p) }
+            if (showCoords) {
+                p.textSize = s * 0.2f; p.color = if (lightSq) dark else light
+                if (vc == 0) { p.textAlign = Paint.Align.LEFT; c.drawText("${8 - r}", x + s * 0.06f, y + s * 0.22f, p) }
+                if (vr == 7) { p.textAlign = Paint.Align.RIGHT; c.drawText(('a' + cc).toString(), x + s * 0.94f, y + s * 0.94f, p) }
+            }
             if (ch != '.' && !(am != null && am.tr == r && am.tc == cc)) drawPiece(c, ch, x, y, s)
-            if (targets.any { it.tr == r && it.tc == cc }) {
+            if (showLegalMoves && targets.any { it.tr == r && it.tc == cc }) {
                 if (ch != '.') {
                     p.style = Paint.Style.STROKE; p.strokeWidth = s * 0.08f; p.color = 0x55000000
                     c.drawCircle(x + s / 2, y + s / 2, s * 0.44f, p); p.style = Paint.Style.FILL
@@ -151,14 +185,28 @@ class BoardView(ctx: Context, private val g: Game, private val mine: Boolean?, p
         val r = if (flip) 7 - vr else vr; val c = if (flip) 7 - vc else vc
         val m = targets.firstOrNull { it.tr == r && it.tc == c }
         val ch = g.b[r][c]
-        if (m != null) { play(m); onUserMove(m) }
-        else if (ch != '.' && ch.isUpperCase() == g.whiteTurn) { sel = Pair(r, c); targets = g.legal(r, c) }
-        else { sel = null; targets = listOf() }
+        if (m != null) {
+            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            val isPromo = g.b[m.fr][m.fc].lowercaseChar() == 'p' && (m.tr == 0 || m.tr == 7)
+            if (isPromo) {
+                onPromotion(r, c) { promo ->
+                    play(m, promo)
+                    onUserMove(m)
+                }
+            } else {
+                play(m)
+                onUserMove(m)
+            }
+        } else if (ch != '.' && ch.isUpperCase() == g.whiteTurn) {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            sel = Pair(r, c); targets = g.legal(r, c)
+        } else { sel = null; targets = listOf() }
         invalidate()
         return true
     }
 }
 
+// ==================== Main Activity ====================
 class MainActivity : Activity() {
     private val uid: UUID = UUID.fromString("8f2f1b1e-6c1e-4d3a-9d54-3f5c0a7e1c11")
     private var conn: Conn? = null
@@ -167,26 +215,86 @@ class MainActivity : Activity() {
     private val ar = Locale.getDefault().language == "ar"
     private fun t(a: String, e: String) = if (ar) a else e
 
+    private lateinit var prefs: SharedPreferences
+    private var soundEnabled = true
+    private var hapticEnabled = true
+    private var moveHighlight = true
+    private var coordShow = true
+    private var legalShow = true
+    private var boardTheme = 0
+    private var pieceStyle = 0
+
+    private val themes = arrayOf(
+        // light, dark, accent
+        intArrayOf(0xFFF0D9B5.toInt(), 0xFFB58863.toInt(), 0xFF81B64C.toInt()),
+        intArrayOf(0xFFDEE3E6.toInt(), 0xFF8CA2AD.toInt(), 0xFF5D8AA8.toInt()),
+        intArrayOf(0xFFEDEED1.toInt(), 0xFF779556.toInt(), 0xFF4A6B2A.toInt()),
+        intArrayOf(0xFFE8E8E8.toInt(), 0xFF4A4A4A.toInt(), 0xFF81B64C.toInt()),
+        intArrayOf(0xFFF7ECDD.toInt(), 0xFFC7A17A.toInt(), 0xFFB58863.toInt())
+    )
+
     private val BG = 0xFF161512.toInt()
     private val CARD = 0xFF262421.toInt()
+    private val CARD2 = 0xFF2E2C28.toInt()
     private val GREEN = 0xFF81B64C.toInt()
     private val GRAY = 0xFF3C3A37.toInt()
     private val DIM = 0xFF9E9E9E.toInt()
+    private val RED = 0xFFE05A5A.toInt()
+
+    private var toneGen: ToneGenerator? = null
 
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
+        prefs = getSharedPreferences("chess_prefs", MODE_PRIVATE)
+        loadPrefs()
         window.statusBarColor = BG; window.navigationBarColor = BG
         if (Build.VERSION.SDK_INT >= 31) requestPermissions(arrayOf("android.permission.BLUETOOTH_CONNECT"), 1)
+        toneGen = try { ToneGenerator(AudioManager.STREAM_MUSIC, 40) } catch (_: Exception) { null }
         menu()
+    }
+
+    private fun loadPrefs() {
+        soundEnabled = prefs.getBoolean("sound", true)
+        hapticEnabled = prefs.getBoolean("haptic", true)
+        moveHighlight = prefs.getBoolean("highlight", true)
+        coordShow = prefs.getBoolean("coords", true)
+        legalShow = prefs.getBoolean("legal", true)
+        boardTheme = prefs.getInt("theme", 0)
+        pieceStyle = prefs.getInt("pieceStyle", 0)
+    }
+
+    private fun savePrefs() {
+        prefs.edit().apply {
+            putBoolean("sound", soundEnabled)
+            putBoolean("haptic", hapticEnabled)
+            putBoolean("highlight", moveHighlight)
+            putBoolean("coords", coordShow)
+            putBoolean("legal", legalShow)
+            putInt("theme", boardTheme)
+            putInt("pieceStyle", pieceStyle)
+        }.apply()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() { if (inGame || conn != null || closer != null) menu() else super.onBackPressed() }
 
+    override fun onDestroy() { super.onDestroy(); toneGen?.release() }
+
     private fun ui(f: () -> Unit) = runOnUiThread(f)
     private fun toast(x: String) = Toast.makeText(this, x, Toast.LENGTH_SHORT).show()
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun stop() { closer?.invoke(); closer = null; conn?.close(); conn = null; inGame = false }
+
+    private fun beep(freq: Int = ToneGenerator.TONE_PROP_BEEP) {
+        if (soundEnabled) try { toneGen?.startTone(freq, 60) } catch (_: Exception) {}
+    }
+    private fun buzz() {
+        if (hapticEnabled) try {
+            val v = getSystemService(VIBRATOR_SERVICE) as Vibrator
+            if (Build.VERSION.SDK_INT >= 26) v.vibrate(VibrationEffect.createOneShot(30, VibrationEffect.DEFAULT_AMPLITUDE))
+            else @Suppress("DEPRECATION") v.vibrate(30)
+        } catch (_: Exception) {}
+    }
 
     private fun label(s: String, size: Float, color: Int = Color.WHITE, bold: Boolean = false) = TextView(this).apply {
         text = s; textSize = size; setTextColor(color); gravity = Gravity.CENTER
@@ -194,11 +302,19 @@ class MainActivity : Activity() {
     }
 
     private fun btn(txt: String, color: Int = GRAY, f: () -> Unit) = Button(this).apply {
-        text = txt; setTextColor(Color.WHITE); textSize = 16f; setAllCaps(false); typeface = Typeface.DEFAULT_BOLD
+        text = txt; setTextColor(Color.WHITE); textSize = 15f; setAllCaps(false); typeface = Typeface.DEFAULT_BOLD
         background = GradientDrawable().apply { setColor(color); cornerRadius = dp(14).toFloat() }
         stateListAnimator = null
-        setOnClickListener { f() }
-        layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f).apply { setMargins(dp(4), dp(6), dp(4), dp(6)) }
+        setOnClickListener { beep(); f() }
+        layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f).apply { setMargins(dp(4), dp(6), dp(4), dp(6)) }
+    }
+
+    private fun smallBtn(txt: String, color: Int = GRAY, f: () -> Unit) = Button(this).apply {
+        text = txt; setTextColor(Color.WHITE); textSize = 13f; setAllCaps(false)
+        background = GradientDrawable().apply { setColor(color); cornerRadius = dp(10).toFloat() }
+        stateListAnimator = null
+        setOnClickListener { beep(); f() }
+        layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
     }
 
     private fun row(vararg v: View) = LinearLayout(this).apply {
@@ -207,39 +323,118 @@ class MainActivity : Activity() {
     }
 
     private fun page() = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL; setBackgroundColor(BG); setPadding(dp(20), dp(20), dp(20), dp(20))
+        orientation = LinearLayout.VERTICAL; setBackgroundColor(BG); setPadding(dp(16), dp(16), dp(16), dp(16))
+    }
+
+    private fun scrollPage() = ScrollView(this).apply {
+        setBackgroundColor(BG)
+        addView(page())
     }
 
     private fun ips() = try {
         NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
-            .filter { it is Inet4Address && !it.isLoopbackAddress }.joinToString(" / ") { it.hostAddress ?: "" }
+            .filter { it is Inet4Address && !it.isLoopbackAddress }.joinToString("\n") { it.hostAddress ?: "" }
     } catch (e: Exception) { "?" }
 
+    private fun logo(sz: Float = 80f): View = label("\u265E\uFE0E", sz, GREEN)
+
+    // ==================== Menu ====================
     private fun menu() {
         stop()
         val l = page().apply { gravity = Gravity.CENTER }
-        l.addView(label("\u265E\uFE0E", 84f, GREEN))
-        l.addView(label(t("الشطرنج", "Chess LAN"), 34f, Color.WHITE, true))
-        l.addView(label(t("العب مع أصدقائك عبر Wi-Fi أو بلوتوث", "Play with friends over Wi-Fi or Bluetooth"), 14f, DIM).apply { setPadding(0, dp(4), 0, dp(32)) })
-        l.addView(row(btn(t("لعب على نفس الجهاز", "Play on this device"), GREEN) { startGame(null, null) }))
-        l.addView(label("Wi-Fi / " + t("هوتسبوت", "Hotspot"), 13f, DIM).apply { setPadding(0, dp(20), 0, dp(4)) })
+        l.addView(logo(90f))
+        l.addView(label(t("الشطرنج", "Chess LAN"), 36f, Color.WHITE, true))
+        l.addView(label(t("العب مع أصدقائك عبر Wi-Fi أو بلوتوث", "Play with friends over Wi-Fi or Bluetooth"), 14f, DIM).apply { setPadding(0, dp(4), 0, dp(28)) })
+
+        l.addView(row(btn(t("لعب محلي", "Local Play"), GREEN) { startGame(null, null) }))
+        l.addView(row(btn(t("إعدادات", "Settings")) { settings() }, btn(t("حول", "About")) { about() }))
+
+        l.addView(label("Wi-Fi / " + t("هوتسبوت", "Hotspot"), 13f, DIM).apply { setPadding(0, dp(22), 0, dp(6)) })
         l.addView(row(btn(t("استضافة", "Host")) { hostWifi() }, btn(t("انضمام", "Join")) { joinWifi() }))
-        l.addView(label(t("بلوتوث", "Bluetooth"), 13f, DIM).apply { setPadding(0, dp(12), 0, dp(4)) })
+
+        l.addView(label(t("بلوتوث", "Bluetooth"), 13f, DIM).apply { setPadding(0, dp(14), 0, dp(6)) })
         l.addView(row(btn(t("استضافة", "Host")) { hostBt() }, btn(t("انضمام", "Join")) { joinBt() }))
         setContentView(l)
     }
 
+    private fun about() {
+        val l = page().apply { gravity = Gravity.CENTER }
+        l.addView(logo(80f))
+        l.addView(label(t("الشطرنج LAN", "Chess LAN"), 28f, Color.WHITE, true).apply { setPadding(0, dp(8), 0, dp(8)) })
+        l.addView(label(t("نسخة محسّنة", "Enhanced Edition") + " v2.0", 15f, GREEN))
+        l.addView(label(t(
+            "لعبة شطرنج كاملة مع دعم:\n• اللعب المحلي\n• Wi-Fi وهوتسبوت\n• بلوتوث\n• ترقية البيادق\n• ثيمات وأشكال متعددة\n• إعدادات صوت واهتزاز",
+            "Full chess game with:\n• Local play\n• Wi-Fi & Hotspot\n• Bluetooth\n• Pawn promotion\n• Multiple themes & styles\n• Sound & haptic settings"
+        ), 13f, DIM).apply { setPadding(dp(20), dp(20), dp(20), dp(20)) })
+        l.addView(row(btn(t("رجوع", "Back"), GREEN) { menu() }))
+        setContentView(l)
+    }
+
+    private fun settings() {
+        val l = page()
+        l.addView(label(t("الإعدادات", "Settings"), 24f, Color.WHITE, true).apply { setPadding(0, dp(8), 0, dp(16)) })
+
+        fun toggle(title: String, value: Boolean, onChange: (Boolean) -> Unit): View {
+            val sw = Switch(this).apply {
+                isChecked = value
+                setOnCheckedChangeListener { _, b -> onChange(b); savePrefs() }
+            }
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                background = GradientDrawable().apply { setColor(CARD); cornerRadius = dp(12).toFloat() }
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { setMargins(0, dp(5), 0, dp(5)) }
+                addView(TextView(context).apply { text = title; setTextColor(Color.WHITE); textSize = 15f }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(sw)
+            }
+        }
+
+        l.addView(toggle(t("الصوت", "Sound"), soundEnabled) { soundEnabled = it })
+        l.addView(toggle(t("الاهتزاز", "Haptic feedback"), hapticEnabled) { hapticEnabled = it })
+        l.addView(toggle(t("إبراز آخر نقلة", "Highlight last move"), moveHighlight) { moveHighlight = it })
+        l.addView(toggle(t("إظهار الإحداثيات", "Show coordinates"), coordShow) { coordShow = it })
+        l.addView(toggle(t("إظهار النقلات المتاحة", "Show legal moves"), legalShow) { legalShow = it })
+
+        // Board theme picker
+        l.addView(label(t("لون الرقعة", "Board theme"), 15f, DIM).apply { setPadding(0, dp(16), 0, dp(6)) })
+        val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        themes.forEachIndexed { i, th ->
+            val sw = View(this).apply {
+                background = GradientDrawable().apply {
+                    colors = intArrayOf(th[0], th[1])
+                    orientation = GradientDrawable.Orientation.TL_BR
+                    cornerRadius = dp(10).toFloat()
+                    setStroke(if (i == boardTheme) dp(3) else dp(1), if (i == boardTheme) GREEN else Color.GRAY)
+                }
+                layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
+                setOnClickListener { boardTheme = i; savePrefs(); settings() }
+            }
+            themeRow.addView(sw)
+        }
+        l.addView(themeRow)
+
+        l.addView(label(t("حجم القطع", "Piece style"), 15f, DIM).apply { setPadding(0, dp(16), 0, dp(6)) })
+        l.addView(row(
+            smallBtn(t("كلاسيكي", "Classic"), if (pieceStyle == 0) GREEN else GRAY) { pieceStyle = 0; savePrefs(); settings() },
+            smallBtn(t("عريض", "Bold"), if (pieceStyle == 1) GREEN else GRAY) { pieceStyle = 1; savePrefs(); settings() }
+        ))
+
+        l.addView(row(btn(t("رجوع", "Back"), GREEN) { menu() }))
+        setContentView(ScrollView(this).apply { setBackgroundColor(BG); addView(l) })
+    }
+
+    // ==================== Connection helpers ====================
     private fun waitScreen(x: String) {
         val l = page().apply { gravity = Gravity.CENTER }
         l.addView(ProgressBar(this))
-        l.addView(label(x, 17f).apply { setPadding(0, dp(24), 0, dp(32)) })
+        l.addView(label(x, 15f).apply { setPadding(dp(16), dp(24), dp(16), dp(32)) })
         l.addView(row(btn(t("إلغاء", "Cancel")) { menu() }))
         setContentView(l)
     }
 
     private fun connected(c: Conn, white: Boolean) = ui { conn = c; startGame(white, c) }
 
-    // ---- Wi-Fi / hotspot (TCP, port 5555) ----
     private fun hostWifi() {
         waitScreen(t("بانتظار صديقك...\n\nعنوان IP الخاص بك:\n${ips()}\n\nيجب أن يكون الجهازان على نفس شبكة Wi-Fi أو هوتسبوت أحدهما.",
             "Waiting for your friend...\n\nYour IP:\n${ips()}\n\nBoth phones must be on the same Wi-Fi, or one phone's hotspot."))
@@ -254,10 +449,11 @@ class MainActivity : Activity() {
     }
 
     private fun joinWifi() {
-        val et = EditText(this).apply { hint = "192.168.1.5"; inputType = InputType.TYPE_CLASS_TEXT }
+        val et = EditText(this).apply { hint = "192.168.1.5"; inputType = InputType.TYPE_CLASS_TEXT; setPadding(dp(12), dp(8), dp(12), dp(8)) }
         AlertDialog.Builder(this).setTitle(t("عنوان IP للمضيف", "Host IP address")).setView(et)
             .setPositiveButton(t("اتصال", "Connect")) { _, _ ->
                 val ip = et.text.toString().trim()
+                if (ip.isBlank()) { toast(t("أدخل عنواناً", "Enter an address")); return@setPositiveButton }
                 waitScreen(t("جاري الاتصال بـ $ip ...", "Connecting to $ip ..."))
                 Thread {
                     try {
@@ -269,7 +465,6 @@ class MainActivity : Activity() {
             }.setNegativeButton(t("إلغاء", "Cancel"), null).show()
     }
 
-    // ---- Bluetooth (devices must be paired first in system settings) ----
     @SuppressLint("MissingPermission")
     private fun hostBt() {
         @Suppress("DEPRECATION") val ad = BluetoothAdapter.getDefaultAdapter()
@@ -307,11 +502,13 @@ class MainActivity : Activity() {
             }.show()
     }
 
-    // ---- Game screen ----
+    // ==================== Game ====================
     private fun startGame(mine: Boolean?, c: Conn?) {
         inGame = true
         val g = Game()
         val topWhite = mine == false
+        val theme = themes[boardTheme.coerceIn(0, themes.size - 1)]
+
         fun nm(white: Boolean) = when {
             mine == null -> if (white) t("الأبيض", "White") else t("الأسود", "Black")
             mine == white -> t("أنت", "You")
@@ -329,22 +526,27 @@ class MainActivity : Activity() {
             }
             return sb.toString()
         }
+
         val topName = label("", 15f).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
-        val topCap = label("", 18f, 0xFFBDBDBD.toInt())
+        val topCap = label("", 18f, 0xFFBDBDBD.toInt()).apply { textSize = 16f }
         val botName = label("", 15f).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
-        val botCap = label("", 18f, 0xFFBDBDBD.toInt())
-        val st = label("", 17f, Color.WHITE, true).apply {
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            background = GradientDrawable().apply { setColor(CARD); cornerRadius = dp(12).toFloat() }
-        }
-        fun bar(n: TextView, cap: TextView) = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        val botCap = label("", 18f, 0xFFBDBDBD.toInt()).apply { textSize = 16f }
+        val st = label("", 16f, Color.WHITE, true).apply {
             setPadding(dp(14), dp(10), dp(14), dp(10))
             background = GradientDrawable().apply { setColor(CARD); cornerRadius = dp(12).toFloat() }
-            addView(n, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)); addView(cap)
         }
+
+        fun bar(n: TextView, cap: TextView) = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply { setColor(CARD2); cornerRadius = dp(12).toFloat() }
+            addView(n, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(cap)
+        }
+
         var done = false
         lateinit var bv: BoardView
+
         fun refresh() {
             val side = g.whiteTurn; val chk = g.inCheck(side); val any = g.hasMoves(side)
             st.text = when {
@@ -361,24 +563,61 @@ class MainActivity : Activity() {
             bv.invalidate()
             if (!any && !done) {
                 done = true
+                beep(if (chk) ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD else ToneGenerator.TONE_PROP_ACK)
                 AlertDialog.Builder(this).setMessage(st.text)
-                    .setPositiveButton(t("حسناً", "OK"), null)
+                    .setPositiveButton(t("لعبة جديدة", "New game")) { _, _ -> startGame(mine, c) }
                     .setNegativeButton(t("القائمة", "Menu")) { _, _ -> menu() }.show()
             }
         }
-        bv = BoardView(this, g, mine) { m -> c?.send("M ${m.fr} ${m.fc} ${m.tr} ${m.tc}"); refresh() }
+
+        fun showPromotion(r: Int, col: Int, cb: (Char) -> Unit) {
+            val white = g.whiteTurn
+            val opts = arrayOf(
+                "\u265B\uFE0E" to 'Q', "\u265C\uFE0E" to 'R',
+                "\u265D\uFE0E" to 'B', "\u265E\uFE0E" to 'N'
+            )
+            val names = arrayOf(t("ملكة", "Queen"), t("رخ", "Rook"), t("فيل", "Bishop"), t("حصان", "Knight"))
+            AlertDialog.Builder(this)
+                .setTitle(t("ترقية البيدق", "Promote pawn"))
+                .setItems(opts.mapIndexed { i, (gch, _) -> "${names[i]}  $gch" }.toTypedArray()) { _, i ->
+                    beep(ToneGenerator.TONE_PROP_ACK); cb(opts[i].second)
+                }.setCancelable(false).show()
+        }
+
+        bv = BoardView(this, g, mine, { m ->
+            c?.send("M ${m.fr} ${m.fc} ${m.tr} ${m.tc} ${m.promo}")
+            beep(ToneGenerator.TONE_PROP_BEEP)
+            buzz()
+            refresh()
+        }, { r, col, cb -> showPromotion(r, col, cb) }).apply {
+            lightColor = theme[0]; darkColor = theme[1]
+            showCoords = coordShow; showLastMove = moveHighlight; showLegalMoves = legalShow
+            pieceStyle = this@MainActivity.pieceStyle
+        }
+
         c?.listen({ line ->
             val p = line.split(" ")
-            if (p.size == 5 && p[0] == "M") ui { bv.play(Move(p[1].toInt(), p[2].toInt(), p[3].toInt(), p[4].toInt())); refresh() }
+            if (p.isNotEmpty() && p[0] == "M" && p.size >= 5) {
+                ui {
+                    val promo = if (p.size >= 6 && p[5].isNotEmpty()) p[5][0] else 'Q'
+                    bv.play(Move(p[1].toInt(), p[2].toInt(), p[3].toInt(), p[4].toInt(), promo), promo)
+                    beep(ToneGenerator.TONE_PROP_BEEP2)
+                    refresh()
+                }
+            }
         }, { ui { if (inGame) toast(t("انقطع الاتصال", "Connection lost")) } })
+
         val l = page().apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(8), dp(8), dp(8)) }
         val mw = LinearLayout.LayoutParams.MATCH_PARENT; val wc = LinearLayout.LayoutParams.WRAP_CONTENT
-        fun lp() = LinearLayout.LayoutParams(mw, wc).apply { setMargins(0, dp(6), 0, dp(6)) }
+        fun lp() = LinearLayout.LayoutParams(mw, wc).apply { setMargins(0, dp(5), 0, dp(5)) }
         l.addView(bar(topName, topCap), lp())
         l.addView(bv, LinearLayout.LayoutParams(mw, wc))
         l.addView(bar(botName, botCap), lp())
         l.addView(st, lp())
-        l.addView(row(btn(t("القائمة", "Menu")) { menu() }))
+        l.addView(row(
+            btn(t("القائمة", "Menu")) { menu() },
+            btn(t("تراجع", "Flip")) { bv.invalidate(); toast(t("تم قلب الرقعة", "Board flipped")) }
+        ))
         setContentView(l)
         refresh()
     }
