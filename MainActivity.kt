@@ -69,13 +69,11 @@ class BoardView(
     private var bShader: Shader? = null
     private val flip get() = mine == false
 
-    // Theme colors
     var lightColor = 0xFFF0D9B5.toInt()
     var darkColor = 0xFFB58863.toInt()
     var showCoords = true
     var showLastMove = true
     var showLegalMoves = true
-    var pieceStyle = 0 
 
     private val light get() = lightColor
     private val dark get() = darkColor
@@ -218,7 +216,6 @@ class MainActivity : Activity() {
     private var coordShow = true
     private var legalShow = true
     private var boardTheme = 0
-    private var pieceStyle = 0
 
     private val themes = arrayOf(
         intArrayOf(0xFFF0D9B5.toInt(), 0xFFB58863.toInt(), 0xFF81B64C.toInt()),
@@ -254,7 +251,6 @@ class MainActivity : Activity() {
         coordShow = prefs.getBoolean("coords", true)
         legalShow = prefs.getBoolean("legal", true)
         boardTheme = prefs.getInt("theme", 0)
-        pieceStyle = prefs.getInt("pieceStyle", 0)
     }
 
     private fun savePrefs() {
@@ -265,7 +261,6 @@ class MainActivity : Activity() {
             putBoolean("coords", coordShow)
             putBoolean("legal", legalShow)
             putInt("theme", boardTheme)
-            putInt("pieceStyle", pieceStyle)
         }.apply()
     }
 
@@ -301,14 +296,6 @@ class MainActivity : Activity() {
         stateListAnimator = null
         setOnClickListener { beep(); f() }
         layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f).apply { setMargins(dp(4), dp(6), dp(4), dp(6)) }
-    }
-
-    private fun smallBtn(txt: String, color: Int = GRAY, f: () -> Unit) = Button(this).apply {
-        text = txt; setTextColor(Color.WHITE); textSize = 13f; setAllCaps(false)
-        background = GradientDrawable().apply { setColor(color); cornerRadius = dp(10).toFloat() }
-        stateListAnimator = null
-        setOnClickListener { beep(); f() }
-        layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
     }
 
     private fun row(vararg v: View) = LinearLayout(this).apply {
@@ -401,12 +388,6 @@ class MainActivity : Activity() {
             themeRow.addView(sw)
         }
         l.addView(themeRow)
-
-        l.addView(label(t("حجم القطع", "Piece style"), 15f, DIM).apply { setPadding(0, dp(16), 0, dp(6)) })
-        l.addView(row(
-            smallBtn(t("كلاسيكي", "Classic"), if (pieceStyle == 0) GREEN else GRAY) { pieceStyle = 0; savePrefs(); settings() },
-            smallBtn(t("عريض", "Bold"), if (pieceStyle == 1) GREEN else GRAY) { pieceStyle = 1; savePrefs(); settings() }
-        ))
 
         l.addView(row(btn(t("رجوع", "Back"), GREEN) { menu() }))
         setContentView(ScrollView(this).apply { setBackgroundColor(BG); addView(l) })
@@ -579,7 +560,6 @@ class MainActivity : Activity() {
         }, { r, col, cb -> showPromotion(r, col, cb) }).apply {
             lightColor = theme[0]; darkColor = theme[1]
             showCoords = coordShow; showLastMove = moveHighlight; showLegalMoves = legalShow
-            pieceStyle = this@MainActivity.pieceStyle
         }
 
         c?.listen({ line ->
@@ -611,7 +591,6 @@ class MainActivity : Activity() {
 }
 
 // ==================== Chess Engine (Move & Game) ====================
-// تم دمج هذه الكلاسات هنا لضمان نجاح البناء في ملف واحد
 data class Move(
     val fr: Int, val fc: Int, val tr: Int, val tc: Int,
     val promo: Char = ' '
