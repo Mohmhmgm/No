@@ -1,23 +1,32 @@
 package com.chess.lan
 
-import android.animation.Animator
-import android.animation.AnimatorListenerAdapter
-import android.animation.ValueAnimator
+import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothServerSocket
+import android.bluetooth.BluetoothSocket
 import android.app.Activity
 import android.app.AlertDialog
-import android.bluetooth.BluetoothAdapter
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
+import android.content.pm.PackageManager
 import android.content.SharedPreferences
-import android.graphics.*
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.AudioManager
-import android.media.ToneGenerator
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.text.InputType
@@ -26,9 +35,19 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
-import android.view.animation.DecelerateInterpolator
-import android.view.animation.OvershootInterpolator
-import android.widget.*
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
@@ -38,374 +57,768 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.Locale
+import java.util.Random
 import java.util.UUID
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
-// ==================== Connection ====================
-class Conn(private val sock: Closeable, inp: InputStream, out: OutputStream) {
-    private val w = out.bufferedWriter()
-    private val r = inp.bufferedReader()
-    private val ex = Executors.newSingleThreadExecutor()
-    @Volatile var alive = true
+// -----------------------------------------------------------------------------
+// Chess model and rules. This file is self-contained; no external chess library
+// or third-party dependency is required.
+// -----------------------------------------------------------------------------
+data class Move(
+    val fr: Int,
+    val fc: Int,
+    val tr: Int,
+    val tc: Int,
+    val promo: Char = 'Q'
+)
 
-    fun send(s: String) {
-        ex.execute {
-            try {
-                w.write(s + "\n")
-                w.flush()
-            } catch (_: Exception) {
-                alive = false
+private data class PositionSnapshot(
+    val board: Array<CharArray>,
+    val whiteTurn: Boolean,
+    val whiteKingSide: Boolean,
+    val whiteQueenSide: Boolean,
+    val blackKingSide: Boolean,
+    val blackQueenSide: Boolean,
+    val enPassant: Int,
+    val halfMove: Int,
+    val fullMove: Int
+)
+
+data class MoveRecord(val move: Move, val notation: String)
+
+class Game {
+    var b: Array<CharArray> = emptyBoard()
+        private set
+    var whiteTurn: Boolean = true
+        private set
+    var history: MutableList<MoveRecord> = mutableListOf()
+        private set
+
+    private var whiteKingSide = true
+    private var whiteQueenSide = true
+    private var blackKingSide = true
+    private var blackQueenSide = true
+    private var enPassant = -1
+    private var halfMove = 0
+    private var fullMove = 1
+    private val repetitions = HashMap<String, Int>()
+    private val snapshots = ArrayList<PositionSnapshot>()
+
+    init {
+        reset()
+    }
+
+    fun reset() {
+        b = arrayOf(
+            "rnbqkbnr".toCharArray(), "pppppppp".toCharArray(),
+            "........".toCharArray(), "........".toCharArray(),
+            "........".toCharArray(), "........".toCharArray(),
+            "PPPPPPPP".toCharArray(), "RNBQKBNR".toCharArray()
+        )
+        whiteTurn = true
+        whiteKingSide = true
+        whiteQueenSide = true
+        blackKingSide = true
+        blackQueenSide = true
+        enPassant = -1
+        halfMove = 0
+        fullMove = 1
+        history.clear()
+        snapshots.clear()
+        repetitions.clear()
+        repetitions[positionKey()] = 1
+    }
+
+    private fun inside(r: Int, c: Int) = r in 0..7 && c in 0..7
+    private fun sameSide(a: Char, white: Boolean) = a != '.' && a.isUpperCase() == white
+    private fun enemy(a: Char, white: Boolean) = a != '.' && a.isUpperCase() != white
+
+    private fun snapshot() = PositionSnapshot(
+        Array(8) { b[it].clone() }, whiteTurn,
+        whiteKingSide, whiteQueenSide, blackKingSide, blackQueenSide,
+        enPassant, halfMove, fullMove
+    )
+
+    private fun restore(s: PositionSnapshot) {
+        b = Array(8) { s.board[it].clone() }
+        whiteTurn = s.whiteTurn
+        whiteKingSide = s.whiteKingSide
+        whiteQueenSide = s.whiteQueenSide
+        blackKingSide = s.blackKingSide
+        blackQueenSide = s.blackQueenSide
+        enPassant = s.enPassant
+        halfMove = s.halfMove
+        fullMove = s.fullMove
+    }
+
+    fun searchCopy(): Game {
+        val copy = Game()
+        copy.restore(snapshot())
+        copy.history.clear()
+        copy.history.addAll(history)
+        copy.repetitions.clear()
+        copy.repetitions.putAll(repetitions)
+        return copy
+    }
+
+    fun legal(r: Int, c: Int): List<Move> {
+        if (!inside(r, c)) return emptyList()
+        val piece = b[r][c]
+        if (piece == '.' || piece.isUpperCase() != whiteTurn) return emptyList()
+        return legalMovesFrom(r, c)
+    }
+
+    fun allLegalMoves(): List<Move> {
+        val out = ArrayList<Move>(40)
+        for (r in 0..7) for (c in 0..7) {
+            val piece = b[r][c]
+            if (piece != '.' && piece.isUpperCase() == whiteTurn) out.addAll(legalMovesFrom(r, c))
+        }
+        return out
+    }
+
+    private fun legalMovesFrom(r: Int, c: Int): List<Move> {
+        val piece = b[r][c]
+        val pseudo = pseudoMoves(r, c, piece)
+        val result = ArrayList<Move>(pseudo.size)
+        for (m in pseudo) {
+            val before = snapshot()
+            applyCore(m)
+            val safe = !inCheck(!whiteTurn)
+            restore(before)
+            if (safe) result.add(m)
+        }
+        return result
+    }
+
+    private fun pseudoMoves(r: Int, c: Int, piece: Char): List<Move> {
+        val out = ArrayList<Move>()
+        val white = piece.isUpperCase()
+        val type = piece.lowercaseChar()
+        fun add(tr: Int, tc: Int, promo: Char = 'Q') {
+            if (inside(tr, tc) && !sameSide(b[tr][tc], white) && b[tr][tc].lowercaseChar() != 'k') {
+                out.add(Move(r, c, tr, tc, promo))
             }
+        }
+        when (type) {
+            'p' -> {
+                val d = if (white) -1 else 1
+                val start = if (white) 6 else 1
+                val last = if (white) 0 else 7
+                val one = r + d
+                if (inside(one, c) && b[one][c] == '.') {
+                    if (one == last) listOf('Q', 'R', 'B', 'N').forEach { out.add(Move(r, c, one, c, it)) }
+                    else {
+                        out.add(Move(r, c, one, c))
+                        val two = r + d * 2
+                        if (r == start && b[two][c] == '.') out.add(Move(r, c, two, c))
+                    }
+                }
+                for (dc in intArrayOf(-1, 1)) {
+                    val tr = r + d
+                    val tc = c + dc
+                    if (inside(tr, tc) && ((enemy(b[tr][tc], white) && b[tr][tc].lowercaseChar() != 'k') || (enPassant == tr * 8 + tc && b[r][tc].lowercaseChar() == 'p'))) {
+                        if (tr == last) listOf('Q', 'R', 'B', 'N').forEach { out.add(Move(r, c, tr, tc, it)) }
+                        else out.add(Move(r, c, tr, tc))
+                    }
+                }
+            }
+            'n' -> {
+                val ds = arrayOf(
+                    intArrayOf(-2, -1), intArrayOf(-2, 1), intArrayOf(-1, -2), intArrayOf(-1, 2),
+                    intArrayOf(1, -2), intArrayOf(1, 2), intArrayOf(2, -1), intArrayOf(2, 1)
+                )
+                ds.forEach { add(r + it[0], c + it[1]) }
+            }
+            'b', 'r', 'q' -> {
+                val dirs = ArrayList<IntArray>()
+                if (type != 'r') dirs.addAll(listOf(intArrayOf(-1, -1), intArrayOf(-1, 1), intArrayOf(1, -1), intArrayOf(1, 1)))
+                if (type != 'b') dirs.addAll(listOf(intArrayOf(-1, 0), intArrayOf(1, 0), intArrayOf(0, -1), intArrayOf(0, 1)))
+                for (d in dirs) {
+                    var tr = r + d[0]
+                    var tc = c + d[1]
+                    while (inside(tr, tc)) {
+                        if (sameSide(b[tr][tc], white)) break
+                        if (b[tr][tc].lowercaseChar() != 'k') out.add(Move(r, c, tr, tc))
+                        if (b[tr][tc] != '.') break
+                        tr += d[0]
+                        tc += d[1]
+                    }
+                }
+            }
+            'k' -> {
+                for (dr in -1..1) for (dc in -1..1) if (dr != 0 || dc != 0) add(r + dr, c + dc)
+                if (white && r == 7 && c == 4 && !inCheck(true)) {
+                    if (whiteKingSide && b[7][5] == '.' && b[7][6] == '.' && b[7][7] == 'R' &&
+                        !isSquareAttacked(7, 5, false) && !isSquareAttacked(7, 6, false)) out.add(Move(7, 4, 7, 6))
+                    if (whiteQueenSide && b[7][1] == '.' && b[7][2] == '.' && b[7][3] == '.' && b[7][0] == 'R' &&
+                        !isSquareAttacked(7, 3, false) && !isSquareAttacked(7, 2, false)) out.add(Move(7, 4, 7, 2))
+                } else if (!white && r == 0 && c == 4 && !inCheck(false)) {
+                    if (blackKingSide && b[0][5] == '.' && b[0][6] == '.' && b[0][7] == 'r' &&
+                        !isSquareAttacked(0, 5, true) && !isSquareAttacked(0, 6, true)) out.add(Move(0, 4, 0, 6))
+                    if (blackQueenSide && b[0][1] == '.' && b[0][2] == '.' && b[0][3] == '.' && b[0][0] == 'r' &&
+                        !isSquareAttacked(0, 3, true) && !isSquareAttacked(0, 2, true)) out.add(Move(0, 4, 0, 2))
+                }
+            }
+        }
+        return out
+    }
+
+    private fun isSquareAttacked(r: Int, c: Int, byWhite: Boolean): Boolean {
+        // Pawn attacks are intentionally checked from the attacking side's origin row.
+        val pawnRow = r + if (byWhite) 1 else -1
+        for (dc in intArrayOf(-1, 1)) {
+            val pc = c + dc
+            if (inside(pawnRow, pc) && b[pawnRow][pc] == if (byWhite) 'P' else 'p') return true
+        }
+        val knightSteps = arrayOf(
+            intArrayOf(-2, -1), intArrayOf(-2, 1), intArrayOf(-1, -2), intArrayOf(-1, 2),
+            intArrayOf(1, -2), intArrayOf(1, 2), intArrayOf(2, -1), intArrayOf(2, 1)
+        )
+        for (d in knightSteps) {
+            val rr = r + d[0]; val cc = c + d[1]
+            if (inside(rr, cc) && b[rr][cc] == if (byWhite) 'N' else 'n') return true
+        }
+        for (dr in -1..1) for (dc in -1..1) {
+            if (dr == 0 && dc == 0) continue
+            val rr = r + dr; val cc = c + dc
+            if (inside(rr, cc) && b[rr][cc] == if (byWhite) 'K' else 'k') return true
+        }
+        val dirs = listOf(
+            intArrayOf(-1, 0), intArrayOf(1, 0), intArrayOf(0, -1), intArrayOf(0, 1),
+            intArrayOf(-1, -1), intArrayOf(-1, 1), intArrayOf(1, -1), intArrayOf(1, 1)
+        )
+        for (d in dirs) {
+            var rr = r + d[0]; var cc = c + d[1]; var distance = 1
+            while (inside(rr, cc)) {
+                val x = b[rr][cc]
+                if (x != '.') {
+                    if (x.isUpperCase() == byWhite) {
+                        val kind = x.lowercaseChar()
+                        if (kind == 'q' || (distance == 1 && kind == 'k') ||
+                            (d[0] == 0 || d[1] == 0) && kind == 'r' ||
+                            (d[0] != 0 && d[1] != 0) && kind == 'b') return true
+                    }
+                    break
+                }
+                rr += d[0]; cc += d[1]; distance++
+            }
+        }
+        return false
+    }
+
+    fun inCheck(white: Boolean): Boolean {
+        val king = if (white) 'K' else 'k'
+        for (r in 0..7) for (c in 0..7) if (b[r][c] == king) return isSquareAttacked(r, c, !white)
+        return false
+    }
+
+    fun hasMoves(white: Boolean = whiteTurn): Boolean {
+        if (white == whiteTurn) return allLegalMoves().isNotEmpty()
+        val old = whiteTurn
+        whiteTurn = white
+        val result = allLegalMoves().isNotEmpty()
+        whiteTurn = old
+        return result
+    }
+
+    fun play(move: Move): Boolean {
+        if (!inside(move.fr, move.fc) || !inside(move.tr, move.tc)) return false
+        val legal = legalMovesFrom(move.fr, move.fc)
+        val chosen = legal.firstOrNull {
+            it.tr == move.tr && it.tc == move.tc &&
+                (b[move.fr][move.fc].lowercaseChar() != 'p' || move.tr !in intArrayOf(0, 7) ||
+                    it.promo.equals(move.promo, true))
+        } ?: return false
+        val before = snapshot()
+        val notation = makeNotation(chosen)
+        applyCore(chosen)
+        val check = inCheck(whiteTurn)
+        val noMoves = allLegalMoves().isEmpty()
+        val suffix = if (check && noMoves) "#" else if (check) "+" else ""
+        history.add(MoveRecord(chosen, notation + suffix))
+        val key = positionKey()
+        repetitions[key] = (repetitions[key] ?: 0) + 1
+        // Keep the full pre-move state in a private parallel stack for reliable undo.
+        snapshots.add(before)
+        return true
+    }
+
+    fun undo(): Boolean {
+        if (history.isEmpty() || snapshots.isEmpty()) return false
+        val current = positionKey()
+        val count = repetitions[current] ?: 0
+        if (count <= 1) repetitions.remove(current) else repetitions[current] = count - 1
+        val before = snapshots.removeAt(snapshots.lastIndex)
+        history.removeAt(history.lastIndex)
+        restore(before)
+        return true
+    }
+
+    internal fun searchMake(move: Move) = applyCore(move)
+    internal fun searchRestore(s: Any) = restore(s as PositionSnapshot)
+    internal fun searchSnapshot(): Any = snapshot()
+
+    private fun makeNotation(m: Move): String {
+        val piece = b[m.fr][m.fc]
+        val target = b[m.tr][m.tc]
+        val castle = piece.lowercaseChar() == 'k' && abs(m.tc - m.fc) == 2
+        if (castle) return if (m.tc > m.fc) "O-O" else "O-O-O"
+        val capture = target != '.' || (piece.lowercaseChar() == 'p' && m.fc != m.tc)
+        val prefix = if (piece.lowercaseChar() == 'p') "" else piece.uppercaseChar().toString()
+        val from = "${('a' + m.fc)}${8 - m.fr}"
+        val to = "${('a' + m.tc)}${8 - m.tr}"
+        val promote = if (piece.lowercaseChar() == 'p' && m.tr in intArrayOf(0, 7)) "=${m.promo.uppercaseChar()}" else ""
+        return prefix + (if (capture) if (prefix.isEmpty()) from[0].toString() + "x" else "x" else "") + to + promote
+    }
+
+    private fun applyCore(m: Move) {
+        val piece = b[m.fr][m.fc]
+        val target = b[m.tr][m.tc]
+        val white = piece.isUpperCase()
+        val kind = piece.lowercaseChar()
+        // Moving/captured rooks can remove castling rights.
+        if (piece == 'K') { whiteKingSide = false; whiteQueenSide = false }
+        if (piece == 'k') { blackKingSide = false; blackQueenSide = false }
+        if (piece == 'R' && m.fr == 7 && m.fc == 0) whiteQueenSide = false
+        if (piece == 'R' && m.fr == 7 && m.fc == 7) whiteKingSide = false
+        if (piece == 'r' && m.fr == 0 && m.fc == 0) blackQueenSide = false
+        if (piece == 'r' && m.fr == 0 && m.fc == 7) blackKingSide = false
+        if (target == 'R' && m.tr == 7 && m.tc == 0) whiteQueenSide = false
+        if (target == 'R' && m.tr == 7 && m.tc == 7) whiteKingSide = false
+        if (target == 'r' && m.tr == 0 && m.tc == 0) blackQueenSide = false
+        if (target == 'r' && m.tr == 0 && m.tc == 7) blackKingSide = false
+
+        // En-passant capture.
+        if (kind == 'p' && m.fc != m.tc && target == '.') b[m.fr][m.tc] = '.'
+        b[m.tr][m.tc] = piece
+        b[m.fr][m.fc] = '.'
+
+        // Castling rook move.
+        if (kind == 'k' && abs(m.tc - m.fc) == 2) {
+            if (m.tc == 6) { b[m.tr][5] = b[m.tr][7]; b[m.tr][7] = '.' }
+            else if (m.tc == 2) { b[m.tr][3] = b[m.tr][0]; b[m.tr][0] = '.' }
+        }
+        // Promotion: promote character is always stored uppercase in Move.
+        if (kind == 'p' && m.tr in intArrayOf(0, 7)) {
+            val chosen = m.promo.uppercaseChar().takeIf { it in "QRBN" } ?: 'Q'
+            b[m.tr][m.tc] = if (white) chosen else chosen.lowercaseChar()
+        }
+
+        enPassant = -1
+        if (kind == 'p' && abs(m.tr - m.fr) == 2) enPassant = ((m.tr + m.fr) / 2) * 8 + m.fc
+        halfMove = if (kind == 'p' || target != '.' || (kind == 'p' && m.fc != m.tc)) 0 else halfMove + 1
+        if (!whiteTurn) fullMove++
+        whiteTurn = !whiteTurn
+    }
+
+    private fun positionKey(): String {
+        val board = buildString(72) { for (r in 0..7) for (c in 0..7) append(b[r][c]) }
+        val rights = buildString {
+            if (whiteKingSide) append('K'); if (whiteQueenSide) append('Q')
+            if (blackKingSide) append('k'); if (blackQueenSide) append('q')
+        }.ifEmpty { "-" }
+        return "$board|${if (whiteTurn) 'w' else 'b'}|$rights|$enPassant"
+    }
+
+    fun isThreefold() = (repetitions[positionKey()] ?: 0) >= 3
+    fun isFiftyMoveDraw() = halfMove >= 100
+
+    fun isInsufficientMaterial(): Boolean {
+        val pieces = ArrayList<Pair<Char, Pair<Int, Int>>>()
+        for (r in 0..7) for (c in 0..7) {
+            val p = b[r][c]
+            if (p != '.' && p.lowercaseChar() != 'k') pieces.add(p to (r to c))
+        }
+        if (pieces.isEmpty()) return true
+        if (pieces.any { it.first.lowercaseChar() in "pqr" }) return false
+        if (pieces.size <= 1) return true
+        if (pieces.size == 2 && pieces.all { it.first.lowercaseChar() == 'n' }) {
+            val whiteKnights = pieces.count { it.first.isUpperCase() }
+            val blackKnights = pieces.size - whiteKnights
+            if (whiteKnights == 2 || blackKnights == 2) return true
+        }
+        if (pieces.all { it.first.lowercaseChar() == 'b' }) {
+            val colors = pieces.map { (it.second.first + it.second.second) % 2 }.distinct()
+            return colors.size == 1
+        }
+        return false
+    }
+
+    companion object {
+        private fun emptyBoard() = Array(8) { CharArray(8) { '.' } }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Small built-in chess engine: four levels, alpha-beta search and a time/node
+// ceiling so the UI remains responsive on older Android phones.
+// -----------------------------------------------------------------------------
+object ChessAI {
+    private val random = Random()
+    private val values = mapOf('p' to 100, 'n' to 320, 'b' to 335, 'r' to 500, 'q' to 900, 'k' to 20000)
+    private class SearchLimit : RuntimeException()
+    private var deadline = 0L
+    private var nodeLimit = 30000
+    private var nodes = 0
+
+    fun chooseMove(game: Game, level: Int): Move? {
+        val legal = game.allLegalMoves()
+        if (legal.isEmpty()) return null
+        if (level <= 0) return legal[random.nextInt(legal.size)]
+        deadline = SystemClock.elapsedRealtime() + if (level >= 3) 1450L else 700L
+        nodeLimit = when (level) { 1 -> 2500; 2 -> 12000; else -> 40000 }
+        nodes = 0
+        var best = legal[random.nextInt(legal.size)]
+        val maxDepth = when (level) { 1 -> 1; 2 -> 3; else -> 5 }
+        for (depth in 1..maxDepth) {
+            try {
+                var alpha = -1_000_000
+                var localBest = best
+                val ordered = orderMoves(game, legal)
+                for (m in ordered) {
+                    checkLimit()
+                    val snap = game.searchSnapshot()
+                    game.searchMake(m)
+                    val score = -negamax(game, depth - 1, -1_000_000, -alpha, 1)
+                    game.searchRestore(snap)
+                    if (score > alpha) { alpha = score; localBest = m }
+                }
+                best = localBest
+            } catch (_: SearchLimit) {
+                break
+            } catch (_: Throwable) {
+                break
+            }
+        }
+        return best
+    }
+
+    private fun checkLimit() {
+        nodes++
+        if (nodes > nodeLimit || SystemClock.elapsedRealtime() > deadline) throw SearchLimit()
+    }
+
+    private fun negamax(g: Game, depth: Int, alphaIn: Int, beta: Int, ply: Int): Int {
+        checkLimit()
+        val alphaStart = alphaIn
+        val moves = g.allLegalMoves()
+        if (moves.isEmpty()) return if (g.inCheck(g.whiteTurn)) -100000 + ply else 0
+        if (depth <= 0) return if (g.whiteTurn) evaluateWhite(g) else -evaluateWhite(g)
+        var alpha = alphaIn
+        val ordered = orderMoves(g, moves)
+        for (m in ordered) {
+            val snap = g.searchSnapshot()
+            g.searchMake(m)
+            val score = -negamax(g, depth - 1, -beta, -alpha, ply + 1)
+            g.searchRestore(snap)
+            if (score > alpha) alpha = score
+            if (alpha >= beta) break
+        }
+        if (alpha == alphaStart) return alpha
+        return alpha
+    }
+
+    private fun orderMoves(g: Game, moves: List<Move>): List<Move> = moves.sortedByDescending { m ->
+        val attacker = g.b[m.fr][m.fc].lowercaseChar()
+        var victim = g.b[m.tr][m.tc].lowercaseChar()
+        if (attacker == 'p' && m.fc != m.tc && victim == '.') victim = 'p'
+        val capture = if (victim == '.') 0 else (values[victim] ?: 0) * 10 - (values[attacker] ?: 0)
+        val promotion = if (attacker == 'p' && m.tr in intArrayOf(0, 7)) (values[m.promo.lowercaseChar()] ?: 900) else 0
+        capture + promotion + if (attacker == 'k' && abs(m.tc - m.fc) == 2) 30 else 0
+    }
+
+    private fun evaluateWhite(g: Game): Int {
+        var score = 0
+        var bishopsWhite = 0
+        var bishopsBlack = 0
+        for (r in 0..7) for (c in 0..7) {
+            val p = g.b[r][c]
+            if (p == '.') continue
+            val white = p.isUpperCase()
+            val kind = p.lowercaseChar()
+            val sign = if (white) 1 else -1
+            score += sign * (values[kind] ?: 0)
+            val center = 7 - (abs(3.5f - r) + abs(3.5f - c)).toInt()
+            when (kind) {
+                'p' -> score += sign * ((if (white) 6 - r else r - 1) * 7 + center * 2)
+                'n' -> score += sign * center * 8
+                'b' -> { score += sign * center * 4; if (white) bishopsWhite++ else bishopsBlack++ }
+                'q' -> score += sign * center * 2
+                'k' -> if (g.history.size < 24) score -= sign * center * 3
+            }
+        }
+        if (bishopsWhite >= 2) score += 28
+        if (bishopsBlack >= 2) score -= 28
+        return score
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Socket wrapper. Network IO is never performed on the Android UI thread.
+// -----------------------------------------------------------------------------
+private class Conn(sock: Closeable, input: InputStream, output: OutputStream) {
+    private val socket = sock
+    private val reader: BufferedReader = input.bufferedReader()
+    private val writer: BufferedWriter = output.bufferedWriter()
+    private val writerExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    @Volatile var alive = true
+        private set
+
+    fun send(message: String) {
+        if (!alive) return
+        writerExecutor.execute {
+            try {
+                synchronized(writer) {
+                    writer.write(message)
+                    writer.newLine()
+                    writer.flush()
+                }
+            } catch (_: Exception) { alive = false }
         }
     }
 
-    fun listen(on: (String) -> Unit, end: () -> Unit) {
-        Thread {
+    fun listen(onMessage: (String) -> Unit, onClosed: () -> Unit) {
+        Thread({
             try {
-                r.forEachLine { if (it.isNotBlank()) on(it) }
+                while (alive) {
+                    val line = reader.readLine() ?: break
+                    if (line.isNotBlank()) onMessage(line)
+                }
             } catch (_: Exception) {
+                // A peer disconnect is handled through onClosed.
+            } finally {
+                val wasAlive = alive
+                alive = false
+                if (wasAlive) onClosed()
             }
-            alive = false
-            end()
-        }.start()
+        }, "Chess-network-reader").apply { isDaemon = true; start() }
     }
 
     fun close() {
         alive = false
-        try { sock.close() } catch (_: Exception) {}
-        ex.shutdown()
+        try { socket.close() } catch (_: Exception) {}
+        try { writerExecutor.shutdownNow() } catch (_: Exception) {}
     }
 }
 
-// ==================== Board View ====================
-class BoardView(
-    ctx: android.content.Context,
-    private val g: Game,
-    private val mine: Boolean?,
-    private val onUserMove: (Move) -> Unit,
+// -----------------------------------------------------------------------------
+// Board renderer and touch controller.
+// -----------------------------------------------------------------------------
+private class BoardView(
+    context: Context,
+    private val game: Game,
+    private val playerColor: Boolean?,
+    private val onMove: (Move) -> Unit,
     private val onPromotion: (Boolean, (Char) -> Unit) -> Unit
-) : View(ctx) {
-
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private var sel: Pair<Int, Int>? = null
-    private var targets = listOf<Move>()
-    private var last: Move? = null
-    private var aMove: Move? = null
-    private var aPiece = '.'
-    private var aT = 1f
-    private var wShader: Shader? = null
-    private var bShader: Shader? = null
-    private var goldShader: Shader? = null
-
-    var manualFlip = false
-    private val flip get() = (mine == false) xor manualFlip
-
-    // Theme & Visual settings
-    var lightColor = 0xFFF0D9B5.toInt()
-    var darkColor = 0xFFB58863.toInt()
-    var highlightColor = 0x99F6F669.toInt()
-    var showCoords = true
+) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var selected: Pair<Int, Int>? = null
+    private var targets: List<Move> = emptyList()
+    private var hint: Move? = null
+    private var lastMove: Move? = null
+    var flipped = false
+        set(value) { field = value; invalidate() }
+    var lightSquare = 0xFFF0D9B5.toInt()
+    var darkSquare = 0xFFB58863.toInt()
+    var highlightColor = 0x997EE06A.toInt()
+    var showCoordinates = true
     var showLastMove = true
     var showLegalMoves = true
-    var pieceStyle = 1 // 0: Classic 3D, 1: Modern Vector, 2: Royal Gold-Trim
+    var pieceStyle = 1
 
-    private fun glyph(ch: Char) = when (ch.lowercaseChar()) {
-        'k' -> "\u265A"; 'q' -> "\u265B"; 'r' -> "\u265C"
-        'b' -> "\u265D"; 'n' -> "\u265E"; else -> "\u265F"
-    } + "\uFE0E"
+    private val whiteGradient = LinearGradient(0f, 0f, 0f, 120f, 0xFFFFFFFF.toInt(), 0xFFD7D7D7.toInt(), Shader.TileMode.CLAMP)
+    private val blackGradient = LinearGradient(0f, 0f, 0f, 120f, 0xFF666666.toInt(), 0xFF151515.toInt(), Shader.TileMode.CLAMP)
+    private val goldGradient = LinearGradient(0f, 0f, 120f, 120f, 0xFFFFF1A8.toInt(), 0xFFB7791F.toInt(), Shader.TileMode.CLAMP)
 
-    override fun onMeasure(w: Int, h: Int) {
-        val s = MeasureSpec.getSize(w)
-        setMeasuredDimension(s, s)
+    init {
+        isClickable = true
+        contentDescription = "Chess board"
     }
 
-    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
-        val s = w / 8f
-        wShader = LinearGradient(0f, s * 0.1f, 0f, s * 0.9f, 0xFFFFFFFF.toInt(), 0xFFD6D6D6.toInt(), Shader.TileMode.CLAMP)
-        bShader = LinearGradient(0f, s * 0.1f, 0f, s * 0.9f, 0xFF525252.toInt(), 0xFF141414.toInt(), Shader.TileMode.CLAMP)
-        goldShader = LinearGradient(0f, 0f, s, s, 0xFFFFE082.toInt(), 0xFFFFB300.toInt(), Shader.TileMode.CLAMP)
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        val h = MeasureSpec.getSize(heightMeasureSpec)
+        val maxW = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) w else w
+        val maxH = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) maxW else h
+        val size = min(maxW, maxH).coerceAtLeast(1)
+        setMeasuredDimension(size, size)
     }
 
-    fun resetState() {
-        sel = null
+    fun refreshBoard() {
+        selected = null
         targets = emptyList()
-        last = g.history.lastOrNull()?.move
+        lastMove = game.history.lastOrNull()?.move
+        hint = null
         invalidate()
     }
 
-    fun play(m: Move, promo: Char = 'Q') {
-        aPiece = g.b[m.fr][m.fc]
-        aMove = m
-        val wasPawn = aPiece.lowercaseChar() == 'p'
-        g.apply(m, promo)
-        last = m
-        sel = null
-        targets = emptyList()
-        val isPromo = wasPawn && (m.tr == 0 || m.tr == 7)
-        ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = if (isPromo) 300 else 190
-            interpolator = if (isPromo) OvershootInterpolator(1.1f) else DecelerateInterpolator()
-            addUpdateListener {
-                aT = it.animatedValue as Float
-                invalidate()
-            }
-            addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(a: Animator) {
-                    aMove = null
-                    invalidate()
-                }
-            })
-        }.start()
-    }
+    fun showHint(move: Move?) { hint = move; invalidate() }
 
-    private fun drawPiece(c: Canvas, ch: Char, x: Float, y: Float, s: Float) {
-        val white = ch.isUpperCase()
-        c.save()
-        c.translate(x, y)
+    private fun glyph(piece: Char): String = when (piece) {
+        'K' -> "♔"; 'Q' -> "♕"; 'R' -> "♖"; 'B' -> "♗"; 'N' -> "♘"; 'P' -> "♙"
+        'k' -> "♚"; 'q' -> "♛"; 'r' -> "♜"; 'b' -> "♝"; 'n' -> "♞"; else -> "♟"
+    } + "\uFE0E"
 
-        if (pieceStyle == 1) {
-            drawModernVectorPiece(c, ch, s, white)
+    private fun drawPiece(canvas: Canvas, piece: Char, x: Float, y: Float, size: Float) {
+        val white = piece.isUpperCase()
+        val centerX = x + size / 2f
+        val baseline = y + size * 0.79f
+        val text = glyph(piece)
+        paint.textAlign = Paint.Align.CENTER
+        paint.typeface = Typeface.create("serif", Typeface.BOLD)
+        paint.textSize = size * if (pieceStyle == 3) 0.72f else 0.82f
+        paint.style = Paint.Style.FILL
+        paint.shader = null
+        paint.color = 0x55000000
+        canvas.drawText(text, centerX + size * 0.025f, baseline + size * 0.045f, paint)
+
+        if (pieceStyle == 0) {
+            paint.color = if (white) 0xFFFFFDF5.toInt() else 0xFF171717.toInt()
+            canvas.drawText(text, centerX, baseline, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = size * 0.025f
+            paint.color = if (white) 0xFF594A3A.toInt() else 0xFFE8E0D0.toInt()
+            canvas.drawText(text, centerX, baseline, paint)
+        } else if (pieceStyle == 2) {
+            paint.shader = if (white) goldGradient else blackGradient
+            paint.color = Color.WHITE
+            canvas.drawText(text, centerX, baseline, paint)
+            paint.shader = null
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = size * 0.035f
+            paint.color = 0xFFB7791F.toInt()
+            canvas.drawText(text, centerX, baseline, paint)
         } else {
-            val t = glyph(ch)
-            p.textAlign = Paint.Align.CENTER
-            p.textSize = s * 0.84f
-            p.typeface = Typeface.DEFAULT
-
-            p.style = Paint.Style.FILL
-            p.shader = null
-            p.color = 0x66000000
-            c.drawText(t, s / 2 + s * 0.03f, s * 0.79f + s * 0.04f, p)
-
-            p.shader = if (white) wShader else bShader
-            p.color = Color.WHITE
-            c.drawText(t, s / 2, s * 0.79f, p)
-
-            p.shader = if (pieceStyle == 2) goldShader else null
-            p.style = Paint.Style.STROKE
-            p.strokeWidth = if (pieceStyle == 2) s * 0.045f else s * 0.032f
-            p.color = if (pieceStyle == 2) 0xFFFFD54F.toInt() else (if (white) 0xFF2B2118.toInt() else 0xFFB0B0B0.toInt())
-            c.drawText(t, s / 2, s * 0.79f, p)
+            paint.shader = if (white) whiteGradient else blackGradient
+            paint.color = Color.WHITE
+            canvas.drawText(text, centerX, baseline, paint)
+            paint.shader = null
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = size * 0.032f
+            paint.color = if (white) 0xFF40352B.toInt() else 0xFFBDBDBD.toInt()
+            canvas.drawText(text, centerX, baseline, paint)
+            if (pieceStyle == 3) {
+                paint.style = Paint.Style.FILL
+                paint.textSize = size * 0.15f
+                paint.color = if (white) 0xFFB7791F.toInt() else 0xFF81B64C.toInt()
+                canvas.drawCircle(centerX, y + size * 0.82f, size * 0.035f, paint)
+            }
         }
-
-        p.style = Paint.Style.FILL
-        p.shader = null
-        c.restore()
+        paint.style = Paint.Style.FILL
+        paint.shader = null
     }
 
-    private fun drawModernVectorPiece(c: Canvas, ch: Char, s: Float, white: Boolean) {
-        val cx = s / 2f
-        val fillCol = if (white) 0xFFFAFAFA.toInt() else 0xFF232323.toInt()
-        val strokeCol = if (white) 0xFF232323.toInt() else 0xFFE0E0E0.toInt()
-        val accentCol = if (white) 0xFFD4AF37.toInt() else 0xFF81B64C.toInt()
-
-        p.style = Paint.Style.FILL
-        p.color = 0x44000000
-        c.drawOval(RectF(s * 0.22f, s * 0.80f, s * 0.78f, s * 0.90f), p)
-
-        val basePath = Path().apply {
-            moveTo(s * 0.24f, s * 0.84f)
-            lineTo(s * 0.76f, s * 0.84f)
-            lineTo(s * 0.70f, s * 0.73f)
-            lineTo(s * 0.30f, s * 0.73f)
-            close()
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val size = width / 8f
+        if (size <= 0f) return
+        canvas.save()
+        val clip = Path().apply {
+            addRoundRect(RectF(0f, 0f, width.toFloat(), height.toFloat()), size * 0.12f, size * 0.12f, Path.Direction.CW)
         }
-
-        val bodyPath = Path()
-        when (ch.lowercaseChar()) {
-            'p' -> {
-                bodyPath.moveTo(s * 0.34f, s * 0.73f)
-                bodyPath.quadTo(cx, s * 0.45f, s * 0.42f, s * 0.42f)
-                bodyPath.lineTo(s * 0.58f, s * 0.42f)
-                bodyPath.quadTo(cx, s * 0.45f, s * 0.66f, s * 0.73f)
-                bodyPath.close()
-                bodyPath.addCircle(cx, s * 0.31f, s * 0.13f, Path.Direction.CW)
-            }
-            'r' -> {
-                bodyPath.moveTo(s * 0.31f, s * 0.73f)
-                bodyPath.lineTo(s * 0.35f, s * 0.34f)
-                bodyPath.lineTo(s * 0.28f, s * 0.34f)
-                bodyPath.lineTo(s * 0.28f, s * 0.20f)
-                bodyPath.lineTo(s * 0.38f, s * 0.20f)
-                bodyPath.lineTo(s * 0.38f, s * 0.26f)
-                bodyPath.lineTo(s * 0.45f, s * 0.26f)
-                bodyPath.lineTo(s * 0.45f, s * 0.20f)
-                bodyPath.lineTo(s * 0.55f, s * 0.20f)
-                bodyPath.lineTo(s * 0.55f, s * 0.26f)
-                bodyPath.lineTo(s * 0.62f, s * 0.26f)
-                bodyPath.lineTo(s * 0.62f, s * 0.20f)
-                bodyPath.lineTo(s * 0.72f, s * 0.20f)
-                bodyPath.lineTo(s * 0.72f, s * 0.34f)
-                bodyPath.lineTo(s * 0.65f, s * 0.34f)
-                bodyPath.lineTo(s * 0.69f, s * 0.73f)
-                bodyPath.close()
-            }
-            'b' -> {
-                bodyPath.moveTo(s * 0.32f, s * 0.73f)
-                bodyPath.quadTo(s * 0.28f, s * 0.42f, cx, s * 0.22f)
-                bodyPath.quadTo(s * 0.72f, s * 0.42f, s * 0.68f, s * 0.73f)
-                bodyPath.close()
-                bodyPath.addCircle(cx, s * 0.16f, s * 0.055f, Path.Direction.CW)
-            }
-            'n' -> {
-                bodyPath.moveTo(s * 0.30f, s * 0.73f)
-                bodyPath.quadTo(s * 0.28f, s * 0.45f, s * 0.42f, s * 0.20f)
-                bodyPath.lineTo(s * 0.55f, s * 0.17f)
-                bodyPath.lineTo(s * 0.72f, s * 0.34f)
-                bodyPath.lineTo(s * 0.66f, s * 0.44f)
-                bodyPath.lineTo(s * 0.52f, s * 0.40f)
-                bodyPath.quadTo(s * 0.56f, s * 0.56f, s * 0.68f, s * 0.73f)
-                bodyPath.close()
-            }
-            'q' -> {
-                bodyPath.moveTo(s * 0.30f, s * 0.73f)
-                bodyPath.lineTo(s * 0.22f, s * 0.28f)
-                bodyPath.lineTo(s * 0.37f, s * 0.44f)
-                bodyPath.lineTo(cx, s * 0.22f)
-                bodyPath.lineTo(s * 0.63f, s * 0.44f)
-                bodyPath.lineTo(s * 0.78f, s * 0.28f)
-                bodyPath.lineTo(s * 0.70f, s * 0.73f)
-                bodyPath.close()
-                bodyPath.addCircle(cx, s * 0.16f, s * 0.05f, Path.Direction.CW)
-            }
-            'k' -> {
-                bodyPath.moveTo(s * 0.30f, s * 0.73f)
-                bodyPath.lineTo(s * 0.26f, s * 0.34f)
-                bodyPath.lineTo(cx, s * 0.26f)
-                bodyPath.lineTo(s * 0.74f, s * 0.34f)
-                bodyPath.lineTo(s * 0.70f, s * 0.73f)
-                bodyPath.close()
-                bodyPath.addRect(cx - s * 0.035f, s * 0.10f, cx + s * 0.035f, s * 0.27f, Path.Direction.CW)
-                bodyPath.addRect(cx - s * 0.10f, s * 0.15f, cx + s * 0.10f, s * 0.21f, Path.Direction.CW)
-            }
-        }
-
-        p.style = Paint.Style.FILL
-        p.color = fillCol
-        c.drawPath(bodyPath, p)
-        c.drawPath(basePath, p)
-
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = s * 0.035f
-        p.strokeJoin = Paint.Join.ROUND
-        p.color = strokeCol
-        c.drawPath(bodyPath, p)
-        c.drawPath(basePath, p)
-
-        p.style = Paint.Style.FILL
-        p.color = accentCol
-        c.drawRect(s * 0.31f, s * 0.75f, s * 0.69f, s * 0.78f, p)
-    }
-
-    override fun onDraw(c: Canvas) {
-        val s = width / 8f
-        c.save()
-        c.clipPath(Path().apply {
-            addRoundRect(RectF(0f, 0f, width.toFloat(), width.toFloat()), s * 0.16f, s * 0.16f, Path.Direction.CW)
-        })
-        val side = g.whiteTurn
-        val chk = g.inCheck(side)
-        val am = aMove
-        val lm = last
-
+        canvas.clipPath(clip)
         for (vr in 0..7) for (vc in 0..7) {
-            val r = if (flip) 7 - vr else vr
-            val cc = if (flip) 7 - vc else vc
-            val x = vc * s
-            val y = vr * s
-            val ch = g.b[r][cc]
-            val lightSq = (r + cc) % 2 == 0
+            val r = if (flipped) 7 - vr else vr
+            val c = if (flipped) 7 - vc else vc
+            val x = vc * size
+            val y = vr * size
+            val isLight = (r + c) % 2 == 0
+            paint.style = Paint.Style.FILL
+            paint.shader = null
+            paint.color = if (isLight) lightSquare else darkSquare
+            canvas.drawRect(x, y, x + size, y + size, paint)
 
-            p.style = Paint.Style.FILL
-            p.shader = null
-            p.color = if (lightSq) lightColor else darkColor
-            c.drawRect(x, y, x + s, y + s, p)
-
-            if (showLastMove && ((lm != null && ((lm.fr == r && lm.fc == cc) || (lm.tr == r && lm.tc == cc))) || sel == Pair(r, cc))) {
-                p.color = highlightColor
-                c.drawRect(x, y, x + s, y + s, p)
+            if (showLastMove && lastMove != null &&
+                ((lastMove!!.fr == r && lastMove!!.fc == c) || (lastMove!!.tr == r && lastMove!!.tc == c))) {
+                paint.color = highlightColor
+                canvas.drawRect(x, y, x + size, y + size, paint)
+            }
+            if (selected == Pair(r, c)) {
+                paint.color = 0x777EE06A
+                canvas.drawRect(x, y, x + size, y + size, paint)
+            }
+            if (hint != null && ((hint!!.fr == r && hint!!.fc == c) || (hint!!.tr == r && hint!!.tc == c))) {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = size * 0.055f
+                paint.color = 0xFFFFD54F.toInt()
+                canvas.drawRect(x + size * 0.07f, y + size * 0.07f, x + size * 0.93f, y + size * 0.93f, paint)
+                paint.style = Paint.Style.FILL
             }
 
-            if (chk && ch == (if (side) 'K' else 'k')) {
-                p.shader = RadialGradient(x + s / 2, y + s / 2, s * 0.65f, 0xFFFF2E2E.toInt(), 0x00FF2E2E, Shader.TileMode.CLAMP)
-                c.drawRect(x, y, x + s, y + s, p)
-                p.shader = null
+            val piece = game.b[r][c]
+            if (game.inCheck(game.whiteTurn) && piece == if (game.whiteTurn) 'K' else 'k') {
+                paint.shader = RadialGradient(x + size / 2, y + size / 2, size * 0.75f,
+                    intArrayOf(0x99FF2424.toInt(), 0x00FF2424), null, Shader.TileMode.CLAMP)
+                canvas.drawRect(x, y, x + size, y + size, paint)
+                paint.shader = null
             }
 
-            if (showCoords) {
-                p.textSize = s * 0.19f
-                p.typeface = Typeface.DEFAULT_BOLD
-                p.color = if (lightSq) darkColor else lightColor
+            if (showCoordinates) {
+                paint.textSize = size * 0.17f
+                paint.typeface = Typeface.DEFAULT_BOLD
+                paint.color = if (isLight) darkSquare else lightSquare
                 if (vc == 0) {
-                    p.textAlign = Paint.Align.LEFT
-                    c.drawText("${8 - r}", x + s * 0.06f, y + s * 0.22f, p)
+                    paint.textAlign = Paint.Align.LEFT
+                    canvas.drawText("${8 - r}", x + size * 0.055f, y + size * 0.20f, paint)
                 }
                 if (vr == 7) {
-                    p.textAlign = Paint.Align.RIGHT
-                    c.drawText(('a' + cc).toString(), x + s * 0.94f, y + s * 0.94f, p)
+                    paint.textAlign = Paint.Align.RIGHT
+                    canvas.drawText(('a' + c).toString(), x + size * 0.94f, y + size * 0.95f, paint)
                 }
             }
-
-            if (ch != '.' && !(am != null && am.tr == r && am.tc == cc)) {
-                drawPiece(c, ch, x, y, s)
-            }
-
-            if (showLegalMoves && targets.any { it.tr == r && it.tc == cc }) {
-                if (ch != '.') {
-                    p.style = Paint.Style.STROKE
-                    p.strokeWidth = s * 0.08f
-                    p.color = 0x55000000
-                    c.drawCircle(x + s / 2, y + s / 2, s * 0.44f, p)
-                    p.style = Paint.Style.FILL
+            if (piece != '.') drawPiece(canvas, piece, x, y, size)
+            if (showLegalMoves && targets.any { it.tr == r && it.tc == c }) {
+                if (piece == '.') {
+                    paint.color = 0x66000000
+                    canvas.drawCircle(x + size / 2, y + size / 2, size * 0.13f, paint)
                 } else {
-                    p.color = 0x44000000
-                    c.drawCircle(x + s / 2, y + s / 2, s * 0.16f, p)
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = size * 0.065f
+                    paint.color = 0x88000000.toInt()
+                    canvas.drawCircle(x + size / 2, y + size / 2, size * 0.43f, paint)
+                    paint.style = Paint.Style.FILL
                 }
             }
         }
-
-        if (am != null) {
-            val fvr = if (flip) 7 - am.fr else am.fr
-            val fvc = if (flip) 7 - am.fc else am.fc
-            val tvr = if (flip) 7 - am.tr else am.tr
-            val tvc = if (flip) 7 - am.tc else am.tc
-            drawPiece(c, aPiece, (fvc + (tvc - fvc) * aT) * s, (fvr + (tvr - fvr) * aT) * s, s)
-        }
-        c.restore()
+        canvas.restore()
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (e.action != MotionEvent.ACTION_DOWN) return true
-        if (g.over() || (mine != null && mine != g.whiteTurn)) return true
-        val s = width / 8f
-        val vr = (e.y / s).toInt().coerceIn(0, 7)
-        val vc = (e.x / s).toInt().coerceIn(0, 7)
-        val r = if (flip) 7 - vr else vr
-        val c = if (flip) 7 - vc else vc
-        val m = targets.firstOrNull { it.tr == r && it.tc == c }
-        val ch = g.b[r][c]
-
-        if (m != null) {
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.action != MotionEvent.ACTION_DOWN) return true
+        if (playerColor != null && playerColor != game.whiteTurn) return true
+        if (game.allLegalMoves().isEmpty()) return true
+        val size = width / 8f
+        if (size <= 0) return true
+        val vr = (event.y / size).toInt().coerceIn(0, 7)
+        val vc = (event.x / size).toInt().coerceIn(0, 7)
+        val r = if (flipped) 7 - vr else vr
+        val c = if (flipped) 7 - vc else vc
+        val destination = targets.firstOrNull { it.tr == r && it.tc == c }
+        val piece = game.b[r][c]
+        if (destination != null) {
             performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            val movingPiece = g.b[m.fr][m.fc]
-            val isPromo = movingPiece.lowercaseChar() == 'p' && (m.tr == 0 || m.tr == 7)
-            if (isPromo) {
-                onPromotion(movingPiece.isUpperCase()) { chosenPromo ->
-                    val finalMove = Move(m.fr, m.fc, m.tr, m.tc, chosenPromo)
-                    play(finalMove, chosenPromo)
-                    onUserMove(finalMove)
+            val moving = game.b[destination.fr][destination.fc]
+            if (moving.lowercaseChar() == 'p' && destination.tr in intArrayOf(0, 7)) {
+                onPromotion(moving.isUpperCase()) { selectedPromotion ->
+                    onMove(Move(destination.fr, destination.fc, destination.tr, destination.tc, selectedPromotion))
                 }
-            } else {
-                play(m)
-                onUserMove(m)
-            }
-        } else if (ch != '.' && ch.isUpperCase() == g.whiteTurn) {
+            } else onMove(destination)
+            selected = null
+            targets = emptyList()
+        } else if (piece != '.' && piece.isUpperCase() == game.whiteTurn) {
+            selected = r to c
+            targets = game.legal(r, c)
+            hint = null
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            sel = Pair(r, c)
-            targets = g.legal(r, c)
         } else {
-            sel = null
+            selected = null
             targets = emptyList()
         }
         invalidate()
@@ -413,779 +826,1097 @@ class BoardView(
     }
 }
 
-// ==================== Main Activity ====================
+// -----------------------------------------------------------------------------
+// Android activity: polished native UI, local / AI / Hotspot-Wi-Fi multiplayer,
+// settings, clocks, move history, promotion chooser and connection handling.
+// -----------------------------------------------------------------------------
 class MainActivity : Activity() {
-    private val uid: UUID = UUID.fromString("8f2f1b1e-6c1e-4d3a-9d54-3f5c0a7e1c11")
-    private var conn: Conn? = null
-    private var closer: (() -> Unit)? = null
-    private var inGame = false
-    private val ar = Locale.getDefault().language == "ar"
-    private fun t(a: String, e: String) = if (ar) a else e
+    private enum class Mode { LOCAL, AI, NETWORK }
 
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val networkExecutor = Executors.newCachedThreadPool()
+    private val aiExecutor = Executors.newSingleThreadExecutor()
+    private val bluetoothServiceId = UUID.fromString("2c6e18f8-4b66-4a2f-95f1-3a7d6cf8d23b")
+    private var pendingBluetoothAction: (() -> Unit)? = null
+    @Volatile private var waitingBluetoothServer: Closeable? = null
+    @Volatile private var waitingBluetoothSocket: Closeable? = null
     private lateinit var prefs: SharedPreferences
+    private var connection: Conn? = null
+    @Volatile private var waitingServer: ServerSocket? = null
+    @Volatile private var waitingWifiSocket: Closeable? = null
+    @Volatile private var connectAttempt = 0
+    private var sessionId = 0
+    private var game: Game? = null
+    private var board: BoardView? = null
+    private var mode = Mode.LOCAL
+    private var myWhite = true
+    private var gameOver = false
+    private var aiThinking = false
+    private var aiLevel = 2
+    private var timeMinutes = 10
+    private var whiteSeconds = 600
+    private var blackSeconds = 600
+    private var lastTick = 0L
+    private var timerRunnable: Runnable? = null
+    private var tvStatus: TextView? = null
+    private var tvHistory: TextView? = null
+    private var tvTopName: TextView? = null
+    private var tvBottomName: TextView? = null
+    private var tvTopClock: TextView? = null
+    private var tvBottomClock: TextView? = null
+
     private var soundEnabled = true
-    private var hapticEnabled = true
-    private var moveHighlight = true
-    private var coordShow = true
-    private var legalShow = true
+    private var vibrationEnabled = true
+    private var showCoords = true
+    private var showLastMove = true
+    private var showLegalMoves = true
+    private var autoFlip = true
     private var boardTheme = 0
     private var pieceStyle = 1
-    private var timeMinutes = 10
 
     private val themes = arrayOf(
-        intArrayOf(0xFFF0D9B5.toInt(), 0xFFB58863.toInt(), 0xFF81B64C.toInt()),
-        intArrayOf(0xFFEDEED1.toInt(), 0xFF779556.toInt(), 0xFF4A6B2A.toInt()),
-        intArrayOf(0xFFDEE3E6.toInt(), 0xFF8CA2AD.toInt(), 0xFF5D8AA8.toInt()),
-        intArrayOf(0xFFE8E8E8.toInt(), 0xFF4D4D4D.toInt(), 0xFF81B64C.toInt()),
+        intArrayOf(0xFFF0D9B5.toInt(), 0xFFB58863.toInt(), 0xFF88B05D.toInt()),
+        intArrayOf(0xFFEDEED1.toInt(), 0xFF779556.toInt(), 0xFFB6C88B.toInt()),
+        intArrayOf(0xFFDEE3E6.toInt(), 0xFF8CA2AD.toInt(), 0xFF8FC0DD.toInt()),
+        intArrayOf(0xFFE8E8E8.toInt(), 0xFF4D4D4D.toInt(), 0xFF8BC34A.toInt()),
         intArrayOf(0xFF3C3F41.toInt(), 0xFF232526.toInt(), 0xFF00E676.toInt()),
-        intArrayOf(0xFFE6DAF0.toInt(), 0xFF8866A8.toInt(), 0xFFAB47BC.toInt()),
-        intArrayOf(0xFFF7E4C6.toInt(), 0xFFC87D55.toInt(), 0xFFE65100.toInt()),
-        intArrayOf(0xFFD5E8E4.toInt(), 0xFF49847B.toInt(), 0xFF26A69A.toInt())
+        intArrayOf(0xFFE6DAF0.toInt(), 0xFF8866A8.toInt(), 0xFFC18AD7.toInt()),
+        intArrayOf(0xFFF7E4C6.toInt(), 0xFFC87D55.toInt(), 0xFFFFB74D.toInt()),
+        intArrayOf(0xFFD5E8E4.toInt(), 0xFF49847B.toInt(), 0xFF80CBC4.toInt()),
+        intArrayOf(0xFFDDE7F7.toInt(), 0xFF456A9A.toInt(), 0xFF90CAF9.toInt()),
+        intArrayOf(0xFFF3E5D8.toInt(), 0xFF8D6E63.toInt(), 0xFFFFCC80.toInt())
     )
 
-    private val BG = 0xFF141311.toInt()
-    private val CARD = 0xFF22201D.toInt()
-    private val CARD2 = 0xFF2B2925.toInt()
+    private val BG = 0xFF101315.toInt()
+    private val CARD = 0xFF1B2226.toInt()
+    private val CARD_ALT = 0xFF252F35.toInt()
     private val GREEN = 0xFF81B64C.toInt()
-    private val BLUE = 0xFF3B82F6.toInt()
-    private val GOLD = 0xFFD97706.toInt()
-    private val GRAY = 0xFF383632.toInt()
-    private val DIM = 0xFFA3A3A3.toInt()
+    private val BLUE = 0xFF2879D0.toInt()
+    private val GOLD = 0xFFD89B35.toInt()
+    private val RED = 0xFFB94A48.toInt()
+    private val DIM = 0xFFAAB4B9.toInt()
 
-    private var toneGen: ToneGenerator? = null
-    private val timerHandler = Handler(Looper.getMainLooper())
-    private var timerRunnable: Runnable? = null
+    private fun tr(ar: String, en: String) = if (Locale.getDefault().language == "ar") ar else en
+    private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
 
-    override fun onCreate(s: Bundle?) {
-        super.onCreate(s)
-        prefs = getSharedPreferences("chess_pro_prefs", MODE_PRIVATE)
-        loadPrefs()
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences("chess_lan_ultra", MODE_PRIVATE)
+        loadSettings()
         window.statusBarColor = BG
         window.navigationBarColor = BG
-        if (Build.VERSION.SDK_INT >= 31) {
-            requestPermissions(arrayOf("android.permission.BLUETOOTH_CONNECT", "android.permission.BLUETOOTH_SCAN"), 1)
-        }
-        toneGen = try { ToneGenerator(AudioManager.STREAM_MUSIC, 45) } catch (_: Exception) { null }
-        menu()
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        mainMenu()
     }
 
-    private fun loadPrefs() {
+    private fun loadSettings() {
         soundEnabled = prefs.getBoolean("sound", true)
-        hapticEnabled = prefs.getBoolean("haptic", true)
-        moveHighlight = prefs.getBoolean("highlight", true)
-        coordShow = prefs.getBoolean("coords", true)
-        legalShow = prefs.getBoolean("legal", true)
-        boardTheme = prefs.getInt("theme", 0)
-        pieceStyle = prefs.getInt("pieceStyle", 1)
-        timeMinutes = prefs.getInt("timeMinutes", 10)
+        vibrationEnabled = prefs.getBoolean("vibration", true)
+        showCoords = prefs.getBoolean("coords", true)
+        showLastMove = prefs.getBoolean("lastMove", true)
+        showLegalMoves = prefs.getBoolean("legal", true)
+        autoFlip = prefs.getBoolean("autoFlip", true)
+        boardTheme = prefs.getInt("theme", 0).coerceIn(themes.indices)
+        pieceStyle = prefs.getInt("pieceStyle", 1).coerceIn(0, 3)
+        aiLevel = prefs.getInt("aiLevel", 2).coerceIn(0, 3)
+        timeMinutes = prefs.getInt("time", 10).coerceIn(0, 60)
     }
 
-    private fun savePrefs() {
-        prefs.edit().apply {
-            putBoolean("sound", soundEnabled)
-            putBoolean("haptic", hapticEnabled)
-            putBoolean("highlight", moveHighlight)
-            putBoolean("coords", coordShow)
-            putBoolean("legal", legalShow)
-            putInt("theme", boardTheme)
-            putInt("pieceStyle", pieceStyle)
-            putInt("timeMinutes", timeMinutes)
-        }.apply()
+    private fun saveSettings() {
+        prefs.edit()
+            .putBoolean("sound", soundEnabled)
+            .putBoolean("vibration", vibrationEnabled)
+            .putBoolean("coords", showCoords)
+            .putBoolean("lastMove", showLastMove)
+            .putBoolean("legal", showLegalMoves)
+            .putBoolean("autoFlip", autoFlip)
+            .putInt("theme", boardTheme)
+            .putInt("pieceStyle", pieceStyle)
+            .putInt("aiLevel", aiLevel)
+            .putInt("time", timeMinutes)
+            .apply()
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (inGame || conn != null || closer != null) menu() else super.onBackPressed()
+    private fun makeBackground(color: Int, radius: Int = 16, stroke: Int? = null): GradientDrawable = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
+        if (stroke != null) setStroke(dp(1), stroke)
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        stopTimer()
-        toneGen?.release()
-    }
-
-    private fun stopTimer() {
-        timerRunnable?.let { timerHandler.removeCallbacks(it) }
-        timerRunnable = null
-    }
-
-    private fun ui(f: () -> Unit) = runOnUiThread(f)
-    private fun toast(x: String) = Toast.makeText(this, x, Toast.LENGTH_SHORT).show()
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    private fun stop() {
-        stopTimer()
-        closer?.invoke()
-        closer = null
-        conn?.close()
-        conn = null
-        inGame = false
-    }
-
-    private fun beep(freq: Int = ToneGenerator.TONE_PROP_BEEP) {
-        if (soundEnabled) try { toneGen?.startTone(freq, 65) } catch (_: Exception) {}
-    }
-
-    private fun buzz() {
-        if (hapticEnabled) try {
-            val v = getSystemService(VIBRATOR_SERVICE) as Vibrator
-            if (Build.VERSION.SDK_INT >= 26) v.vibrate(VibrationEffect.createOneShot(28, VibrationEffect.DEFAULT_AMPLITUDE))
-            else @Suppress("DEPRECATION") v.vibrate(28)
-        } catch (_: Exception) {}
-    }
-
-    private fun label(s: String, size: Float, color: Int = Color.WHITE, bold: Boolean = false) = TextView(this).apply {
-        text = s
+    private fun label(text: String, size: Float, color: Int = Color.WHITE, bold: Boolean = false): TextView = TextView(this).apply {
+        this.text = text
         textSize = size
         setTextColor(color)
         gravity = Gravity.CENTER
         if (bold) typeface = Typeface.DEFAULT_BOLD
+        includeFontPadding = true
     }
 
-    private fun btn(txt: String, color: Int = GRAY, f: () -> Unit) = Button(this).apply {
-        text = txt
+    private fun button(text: String, color: Int = CARD_ALT, action: () -> Unit): Button = Button(this).apply {
+        this.text = text
         setTextColor(Color.WHITE)
-        textSize = 15f
+        textSize = 14f
         isAllCaps = false
         typeface = Typeface.DEFAULT_BOLD
-        background = GradientDrawable().apply {
-            setColor(color)
-            cornerRadius = dp(14).toFloat()
-        }
+        background = makeBackground(color, 14)
         stateListAnimator = null
-        setOnClickListener { beep(); f() }
-        layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f).apply { setMargins(dp(4), dp(5), dp(4), dp(5)) }
+        minHeight = dp(48)
+        setPadding(dp(8), dp(6), dp(8), dp(6))
+        setOnClickListener { action() }
+        layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f).apply {
+            setMargins(dp(4), dp(4), dp(4), dp(4))
+        }
     }
 
-    private fun smallBtn(txt: String, color: Int = GRAY, f: () -> Unit) = Button(this).apply {
-        text = txt
-        setTextColor(Color.WHITE)
-        textSize = 13f
-        isAllCaps = false
-        typeface = Typeface.DEFAULT_BOLD
-        background = GradientDrawable().apply {
-            setColor(color)
-            cornerRadius = dp(10).toFloat()
+    private fun smallButton(text: String, color: Int = CARD_ALT, action: () -> Unit): Button = button(text, color, action).apply {
+        textSize = 12f
+        minHeight = dp(42)
+        layoutParams = LinearLayout.LayoutParams(0, dp(43), 1f).apply {
+            setMargins(dp(3), dp(3), dp(3), dp(3))
         }
-        stateListAnimator = null
-        setOnClickListener { beep(); f() }
-        layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
     }
 
-    private fun row(vararg v: View) = LinearLayout(this).apply {
+    private fun horizontal(vararg views: View) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
-        v.forEach { addView(it) }
+        gravity = Gravity.CENTER
+        views.forEach { addView(it) }
     }
 
     private fun page() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(14), dp(16), dp(14))
         setBackgroundColor(BG)
-        setPadding(dp(16), dp(16), dp(16), dp(16))
     }
 
-    private fun getNetworkIps(): List<String> = try {
-        NetworkInterface.getNetworkInterfaces().toList()
-            .flatMap { it.inetAddresses.toList() }
-            .filter { it is Inet4Address && !it.isLoopbackAddress }
-            .mapNotNull { it.hostAddress }
-            .sortedByDescending { it.startsWith("192.168.43.") || it.startsWith("192.168.137.") || it.startsWith("192.168.") }
-    } catch (_: Exception) { emptyList() }
+    private fun card() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(12), dp(12), dp(12), dp(12))
+        background = makeBackground(CARD, 18)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            setMargins(0, dp(6), 0, dp(6))
+        }
+    }
 
-    private fun logo(sz: Float = 86f): View = label("\u265E\uFE0E", sz, GREEN)
+    private fun endCurrentSession(closeConnection: Boolean = true) {
+        sessionId++
+        connectAttempt++ // invalidate any pending host/join task
+        stopClock()
+        waitingServer?.let { try { it.close() } catch (_: Exception) {} }
+        waitingServer = null
+        waitingWifiSocket?.let { try { it.close() } catch (_: Exception) {} }
+        waitingWifiSocket = null
+        waitingBluetoothServer?.let { try { it.close() } catch (_: Exception) {} }
+        waitingBluetoothServer = null
+        waitingBluetoothSocket?.let { try { it.close() } catch (_: Exception) {} }
+        waitingBluetoothSocket = null
+        if (closeConnection) {
+            connection?.close()
+            connection = null
+        }
+        game = null
+        board = null
+        gameOver = false
+        aiThinking = false
+    }
 
-    // ==================== Main Menu ====================
-    private fun menu() {
-        stop()
-        val l = page().apply { gravity = Gravity.CENTER }
-        l.addView(logo(88f))
-        l.addView(label(t("الشطرنج الاحترافي", "Chess LAN Pro"), 32f, Color.WHITE, true))
-        l.addView(label(t("العب عبر نقطة الاتصال (Hotspot)، Wi-Fi أو البلوتوث", "Play via Hotspot, Wi-Fi or Bluetooth"), 13f, DIM).apply {
-            setPadding(0, dp(4), 0, dp(22))
+    override fun onBackPressed() {
+        if (game != null || waitingServer != null || waitingWifiSocket != null || waitingBluetoothServer != null || waitingBluetoothSocket != null || connection != null) {
+            AlertDialog.Builder(this)
+                .setTitle(tr("العودة للقائمة؟", "Return to menu?"))
+                .setMessage(tr("ستنتهي جلسة اللعب الحالية.", "The current game session will close."))
+                .setPositiveButton(tr("نعم", "Yes")) { _, _ -> mainMenu() }
+                .setNegativeButton(tr("متابعة اللعب", "Keep playing"), null)
+                .show()
+        } else super.onBackPressed()
+    }
+
+    override fun onDestroy() {
+        endCurrentSession()
+        networkExecutor.shutdownNow()
+        aiExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    // ------------------------------ Main menu ------------------------------
+    private fun mainMenu() {
+        endCurrentSession()
+        val root = page()
+        root.gravity = Gravity.CENTER_HORIZONTAL
+        root.addView(label("♞", 78f, GREEN, true).apply { setPadding(0, dp(10), 0, 0) })
+        root.addView(label(tr("شطرنج LAN الاحترافي", "CHESS LAN ULTRA"), 25f, Color.WHITE, true).apply {
+            setPadding(0, dp(2), 0, dp(4))
+        })
+        root.addView(label(tr("اللعب الذكي • المواجهات المحلية • الشبكة", "SMART PLAY • LOCAL MATCHES • HOTSPOT MULTIPLAYER"), 10f, DIM).apply {
+            setPadding(dp(6), 0, dp(6), dp(18))
         })
 
-        l.addView(row(btn(t("⚔️ لعب محلي (لاعبان)", "⚔️ Local Play (2P)"), GREEN) { startGame(null, null) }))
-
-        val netCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            background = GradientDrawable().apply { setColor(CARD); cornerRadius = dp(16).toFloat() }
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(0, dp(10), 0, dp(10))
-            }
-        }
-        netCard.addView(label(t("📡 نقطة اتصال (Hotspot) / Wi-Fi", "📡 Hotspot / Wi-Fi Multiplayer"), 14f, Color.WHITE, true).apply {
-            setPadding(0, 0, 0, dp(6))
+        root.addView(button(tr("♟  لاعب ضد لاعب — على نفس الهاتف", "♟  Local two-player"), GREEN) {
+            startGame(Mode.LOCAL, null, true)
         })
-        netCard.addView(row(
-            btn(t("إنشاء غرفة (مضيف)", "Host Game"), BLUE) { hostWifi() },
-            btn(t("انضمام لغرفة", "Join Game"), GRAY) { joinWifi() }
-        ))
-        l.addView(netCard)
+        root.addView(button(tr("🤖  العب ضد الكمبيوتر", "🤖  Play against computer"), BLUE) { chooseAiDifficulty() })
 
-        val btCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            background = GradientDrawable().apply { setColor(CARD); cornerRadius = dp(16).toFloat() }
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(0, dp(4), 0, dp(12))
-            }
-        }
-        btCard.addView(label(t("ᛒ اللعب عبر البلوتوث", "ᛒ Bluetooth Multiplayer"), 14f, Color.WHITE, true).apply {
-            setPadding(0, 0, 0, dp(6))
+        val online = card()
+        online.addView(label(tr("🌐 اللعب عبر نقطة الاتصال أو Wi-Fi", "🌐 Hotspot / Wi-Fi multiplayer"), 15f, Color.WHITE, true).apply {
+            setPadding(0, 0, 0, dp(7))
         })
-        btCard.addView(row(
-            btn(t("استضافة بلوتوث", "Host BT"), GRAY) { hostBt() },
-            btn(t("انضمام بلوتوث", "Join BT"), GRAY) { joinBt() }
-        ))
-        l.addView(btCard)
-
-        l.addView(row(
-            btn(t("⚙️ الإعدادات والثيمات", "⚙️ Settings & Themes"), GOLD) { settings() },
-            btn(t("ℹ️ حول", "ℹ️ About"), GRAY) { about() }
-        ))
-
-        setContentView(ScrollView(this).apply { setBackgroundColor(BG); addView(l) })
-    }
-
-    private fun about() {
-        val l = page().apply { gravity = Gravity.CENTER }
-        l.addView(logo(80f))
-        l.addView(label(t("الشطرنج الاحترافي LAN", "Chess LAN Pro"), 26f, Color.WHITE, true).apply { setPadding(0, dp(8), 0, dp(4)) })
-        l.addView(label("v4.0 Ultra", 14f, GREEN))
-        l.addView(label(t(
-            "• ربط مباشر عبر نقطة الاتصال (Hotspot) و Wi-Fi\n• ترقية البيادق مع اختيار القطعة (ملكة، رخ، فيل، حصان)\n• 3 أنماط قطع عالية الدقة (Modern Vector, Classic, Royal)\n• 8 ثيمات احترافية للرقعة\n• مؤقت شطرنج وسجل نقلات وتراجع",
-            "• Direct Hotspot & Wi-Fi Multiplayer\n• Interactive Pawn Promotion (Q, R, B, N)\n• 3 High-Res Piece Styles (Vector, Classic, Royal)\n• 8 Professional Board Themes\n• Chess Clock, Move History & Undo"
-        ), 14f, DIM).apply { setPadding(dp(16), dp(20), dp(16), dp(24)) })
-        l.addView(row(btn(t("رجوع", "Back"), GREEN) { menu() }))
-        setContentView(l)
-    }
-
-    // ==================== Settings & Themes ====================
-    private fun settings() {
-        val l = page()
-        l.addView(label(t("⚙️ الإعدادات والمظهر", "⚙️ Settings & Appearance"), 22f, Color.WHITE, true).apply {
-            setPadding(0, dp(4), 0, dp(14))
+        online.addView(label(tr("هاتف يفتح الغرفة، والهاتف الثاني يتصل بعنوان IP.", "One phone hosts a room; the second joins using its IP address."), 11f, DIM).apply {
+            setPadding(dp(2), 0, dp(2), dp(7))
         })
-
-        fun toggle(title: String, value: Boolean, onChange: (Boolean) -> Unit): View {
-            val sw = Switch(this).apply {
-                isChecked = value
-                setOnCheckedChangeListener { _, b -> onChange(b); savePrefs() }
-            }
-            return LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(10), dp(14), dp(10))
-                background = GradientDrawable().apply { setColor(CARD); cornerRadius = dp(12).toFloat() }
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    setMargins(0, dp(4), 0, dp(4))
-                }
-                addView(TextView(context).apply { text = title; setTextColor(Color.WHITE); textSize = 15f },
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                addView(sw)
-            }
-        }
-
-        l.addView(toggle(t("🔊 المؤثرات الصوتية", "🔊 Sound Effects"), soundEnabled) { soundEnabled = it })
-        l.addView(toggle(t("📳 الاهتزاز عند الحركة", "📳 Haptic Feedback"), hapticEnabled) { hapticEnabled = it })
-        l.addView(toggle(t("🟨 إبراز آخر نقلة", "🟨 Highlight Last Move"), moveHighlight) { moveHighlight = it })
-        l.addView(toggle(t("🔢 إظهار إحداثيات الرقعة", "🔢 Show Coordinates"), coordShow) { coordShow = it })
-        l.addView(toggle(t("🟢 إظهار النقلات القانونية", "🟢 Show Legal Moves"), legalShow) { legalShow = it })
-
-        l.addView(label(t("⏱️ وقت المباراة (لكل لاعب)", "⏱️ Match Time (Per Player)"), 14f, DIM).apply { setPadding(0, dp(14), 0, dp(6)) })
-        val times = listOf(0 to t("مفتوح", "Unlimited"), 3 to "3m", 5 to "5m", 10 to "10m", 15 to "15m")
-        val timeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        times.forEach { (mins, lbl) ->
-            timeRow.addView(smallBtn(lbl, if (timeMinutes == mins) GREEN else GRAY) {
-                timeMinutes = mins; savePrefs(); settings()
-            })
-        }
-        l.addView(timeRow)
-
-        l.addView(label(t("♟️ شكل وتصميم القطع", "♟️ Piece Design Style"), 14f, DIM).apply { setPadding(0, dp(14), 0, dp(6)) })
-        l.addView(row(
-            smallBtn(t("عصري عالي الدقة", "Vector HD"), if (pieceStyle == 1) GREEN else GRAY) { pieceStyle = 1; savePrefs(); settings() },
-            smallBtn(t("كلاسيكي 3D", "Classic 3D"), if (pieceStyle == 0) GREEN else GRAY) { pieceStyle = 0; savePrefs(); settings() },
-            smallBtn(t("ملكي ذهبي", "Royal Gold"), if (pieceStyle == 2) GREEN else GRAY) { pieceStyle = 2; savePrefs(); settings() }
+        online.addView(horizontal(
+            button(tr("فتح غرفة", "Host room"), BLUE) { hostWifi() },
+            button(tr("دخول غرفة", "Join room"), CARD_ALT) { joinWifi() }
+        ))
+        root.addView(online)
+        root.addView(horizontal(
+            button(tr("ᛒ استضافة بلوتوث", "ᛒ Host Bluetooth"), CARD_ALT) { hostBluetooth() },
+            button(tr("انضمام بلوتوث", "Join Bluetooth"), CARD_ALT) { joinBluetooth() }
         ))
 
-        l.addView(label(t("🎨 ثيمات الرقعة (8 ألوان)", "🎨 Board Themes (8 Colors)"), 14f, DIM).apply { setPadding(0, dp(14), 0, dp(6)) })
-        for (rowIdx in 0..1) {
-            val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-            for (colIdx in 0..3) {
-                val i = rowIdx * 4 + colIdx
-                val th = themes[i]
-                val sw = View(this).apply {
-                    background = GradientDrawable().apply {
-                        colors = intArrayOf(th[0], th[1])
-                        orientation = GradientDrawable.Orientation.TL_BR
-                        cornerRadius = dp(12).toFloat()
-                        setStroke(if (i == boardTheme) dp(3) else dp(1), if (i == boardTheme) GREEN else 0xFF555555.toInt())
-                    }
-                    layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
-                    setOnClickListener { beep(); boardTheme = i; savePrefs(); settings() }
-                }
-                themeRow.addView(sw)
-            }
-            l.addView(themeRow)
-        }
-
-        l.addView(Spacer(this).apply { layoutParams = LinearLayout.LayoutParams(0, dp(14)) })
-        l.addView(row(btn(t("✔️ حفظ والعودة", "✔️ Save & Back"), GREEN) { menu() }))
-        setContentView(ScrollView(this).apply { setBackgroundColor(BG); addView(l) })
+        root.addView(horizontal(
+            button(tr("⚙ الإعدادات والمظهر", "⚙ Settings & themes"), GOLD) { settingsScreen() },
+            button(tr("ⓘ معلومات", "ⓘ About"), CARD_ALT) { aboutScreen() }
+        ))
+        root.addView(label("v5.0 • Offline AI • LAN Socket Play", 10f, 0xFF718087.toInt()).apply {
+            setPadding(0, dp(16), 0, dp(8))
+        })
+        setContentView(ScrollView(this).apply { setFillViewport(true); addView(root) })
     }
 
-    // ==================== Hotspot / Wi-Fi & Bluetooth ====================
-    private fun waitScreen(title: String, subtitle: String, ipToCopy: String? = null) {
-        val l = page().apply { gravity = Gravity.CENTER }
-        l.addView(ProgressBar(this))
-        l.addView(label(title, 18f, Color.WHITE, true).apply { setPadding(dp(16), dp(20), dp(16), dp(8)) })
-        l.addView(label(subtitle, 14f, DIM).apply { setPadding(dp(16), dp(4), dp(16), dp(20)) })
-        if (ipToCopy != null && ipToCopy.isNotBlank()) {
-            l.addView(row(btn(t("📋 نسخ عنوان IP", "📋 Copy IP Address"), BLUE) {
-                val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("HostIP", ipToCopy))
-                toast(t("تم النسخ: $ipToCopy", "Copied: $ipToCopy"))
-            }))
-        }
-        l.addView(row(btn(t("إلغاء", "Cancel"), GRAY) { menu() }))
-        setContentView(l)
-    }
-
-    private fun connected(c: Conn, white: Boolean) = ui {
-        conn = c
-        startGame(white, c)
-    }
-
-    private fun hostWifi() {
-        val ipList = getNetworkIps()
-        val primaryIp = ipList.firstOrNull() ?: "192.168.43.1"
-        val allIps = if (ipList.isEmpty()) t("افتح نقطة الاتصال (Hotspot) أولاً", "Turn on Hotspot first") else ipList.joinToString("\n")
-
-        waitScreen(
-            t("بانتظار انضمام صديقك...", "Waiting for friend to join..."),
-            t("1. افتح نقطة الاتصال (Hotspot) من هاتفك.\n2. اجعل صديقك يتصل بشبكتك.\n3. أعطه عنوان IP التالي:\n\n$allIps",
-                "1. Turn on your phone's Hotspot.\n2. Have your friend connect to it.\n3. Share this IP:\n\n$allIps"),
-            primaryIp
+    private fun chooseAiDifficulty() {
+        val names = arrayOf(
+            tr("سهل جداً — نقلات عشوائية", "Beginner — relaxed moves"),
+            tr("متوسط — يفكر نقلة للأمام", "Casual — short search"),
+            tr("صعب — تحليل أعمق", "Hard — deeper analysis"),
+            tr("خبير — أقوى تحليل متاح", "Expert — strongest built-in search")
         )
-
-        Thread {
-            try {
-                val ss = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(5555))
-                }
-                closer = { ss.close() }
-                val s = ss.accept()
-                ss.close()
-                connected(Conn(s, s.getInputStream(), s.getOutputStream()), true)
-            } catch (_: Exception) {}
-        }.start()
-    }
-
-    private fun joinWifi() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(8))
-        }
-        val et = EditText(this).apply {
-            hint = "192.168.43.1"
-            setText("192.168.43.1")
-            inputType = InputType.TYPE_CLASS_PHONE
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        box.addView(TextView(this).apply {
-            text = t("اتصل بنقطة اتصال (Hotspot) المضيف ثم أدخل عنوان IP الخاص به:", "Connect to Host's Hotspot then enter their IP:")
-            textSize = 13f
-            setPadding(0, 0, 0, dp(8))
-        })
-        box.addView(et)
-
-        val presets = row(
-            smallBtn("192.168.43.1", GRAY) { et.setText("192.168.43.1") },
-            smallBtn("192.168.137.1", GRAY) { et.setText("192.168.137.1") }
-        )
-        box.addView(presets)
-
         AlertDialog.Builder(this)
-            .setTitle(t("الانضمام عبر نقطة الاتصال / Wi-Fi", "Join via Hotspot / Wi-Fi"))
-            .setView(box)
-            .setPositiveButton(t("اتصال", "Connect")) { _, _ ->
-                val ip = et.text.toString().trim()
-                if (ip.isBlank()) {
-                    toast(t("أدخل عنوان IP صحيح", "Enter a valid IP"))
-                    return@setPositiveButton
-                }
-                waitScreen(t("جاري الاتصال بالمضيف...", "Connecting to Host..."), ip)
-                Thread {
-                    try {
-                        val s = Socket()
-                        closer = { s.close() }
-                        s.connect(InetSocketAddress(ip, 5555), 8000)
-                        connected(Conn(s, s.getInputStream(), s.getOutputStream()), false)
-                    } catch (_: Exception) {
-                        ui {
-                            toast(t("فشل الاتصال! تأكد من IP وأنك متصل بنفس الشبكة", "Connection failed! Check IP & network"))
-                            menu()
-                        }
-                    }
-                }.start()
+            .setTitle(tr("اختر قوة الكمبيوتر", "Choose computer strength"))
+            .setSingleChoiceItems(names, aiLevel) { dialog, which ->
+                aiLevel = which
+                saveSettings()
+                dialog.dismiss()
+                startGame(Mode.AI, null, true)
             }
-            .setNegativeButton(t("إلغاء", "Cancel"), null)
+            .setNegativeButton(tr("إلغاء", "Cancel"), null)
             .show()
     }
 
-    @SuppressLint("MissingPermission")
-    private fun hostBt() {
-        @Suppress("DEPRECATION") val ad = BluetoothAdapter.getDefaultAdapter()
-        if (ad == null || !ad.isEnabled) {
-            toast(t("شغّل البلوتوث أولاً", "Turn Bluetooth on first"))
-            return
+    private fun aboutScreen() {
+        val root = page()
+        root.gravity = Gravity.CENTER
+        root.addView(label("♛", 74f, GOLD, true))
+        root.addView(label(tr("شطرنج LAN Ultra", "Chess LAN Ultra"), 24f, Color.WHITE, true))
+        root.addView(label("Version 5.0", 13f, GREEN))
+        root.addView(label(tr(
+            "محرك شطرنج داخلي • 4 مستويات للكمبيوتر • قواعد الشطرنج القياسية • تبييت وأخذ بالتجاوز • ترقية البيدق لأربع قطع • مؤقت وسجل نقلات • 10 ثيمات للرقعة • 4 تصاميم للقطع • لعب عبر Hotspot وWi-Fi وBluetooth",
+            "Built-in chess engine • 4 computer levels • standard chess rules • castling and en passant • four promotion choices • chess clocks and move history • 10 board themes • 4 piece skins • Hotspot and Wi-Fi multiplayer"
+        ), 14f, DIM).apply { setPadding(dp(18), dp(20), dp(18), dp(24)) })
+        root.addView(button(tr("رجوع", "Back"), GREEN) { mainMenu() })
+        setContentView(root)
+    }
+
+    // ----------------------------- Preferences -----------------------------
+    private fun settingsScreen() {
+        val root = page()
+        root.addView(label(tr("الإعدادات والتخصيص", "Settings & customization"), 22f, Color.WHITE, true).apply {
+            setPadding(0, 0, 0, dp(12))
+        })
+
+        fun toggle(title: String, checked: Boolean, change: (Boolean) -> Unit) {
+            val line = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                background = makeBackground(CARD, 13)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    setMargins(0, dp(3), 0, dp(3))
+                }
+            }
+            line.addView(TextView(this).apply {
+                text = title; textSize = 14f; setTextColor(Color.WHITE)
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val sw = Switch(this).apply {
+                isChecked = checked
+                setOnCheckedChangeListener { _, value -> change(value); saveSettings() }
+            }
+            line.addView(sw)
+            root.addView(line)
         }
-        waitScreen(
-            t("بانتظار صديقك عبر البلوتوث...", "Waiting for friend via Bluetooth..."),
-            t("تأكد من اقتران الجهازين في إعدادات البلوتوث.", "Make sure both phones are paired in Bluetooth settings.")
+
+        root.addView(label(tr("طريقة العرض", "Board display"), 13f, DIM, true).apply { gravity = Gravity.START; setPadding(0, dp(7), 0, dp(3)) })
+        toggle(tr("إظهار الإحداثيات", "Show board coordinates"), showCoords) { showCoords = it }
+        toggle(tr("إبراز آخر نقلة", "Highlight last move"), showLastMove) { showLastMove = it }
+        toggle(tr("إظهار النقلات القانونية", "Show legal moves"), showLegalMoves) { showLegalMoves = it }
+        toggle(tr("قلب الرقعة تلقائياً في اللعب الشبكي", "Auto-orient board in network games"), autoFlip) { autoFlip = it }
+        toggle(tr("المؤثرات الصوتية", "Sound effects"), soundEnabled) { soundEnabled = it }
+        toggle(tr("الاهتزاز", "Haptic feedback"), vibrationEnabled) { vibrationEnabled = it }
+
+        root.addView(label(tr("قوة الكمبيوتر الافتراضية", "Default computer strength"), 13f, DIM, true).apply {
+            gravity = Gravity.START; setPadding(0, dp(12), 0, dp(4))
+        })
+        val levelNames = arrayOf(tr("سهل", "Easy"), tr("عادي", "Normal"), tr("صعب", "Hard"), tr("خبير", "Expert"))
+        val levelRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        levelNames.forEachIndexed { i, name ->
+            levelRow.addView(smallButton(name, if (aiLevel == i) GREEN else CARD_ALT) {
+                aiLevel = i; saveSettings(); settingsScreen()
+            })
+        }
+        root.addView(levelRow)
+
+        root.addView(label(tr("وقت كل لاعب", "Time per player"), 13f, DIM, true).apply {
+            gravity = Gravity.START; setPadding(0, dp(12), 0, dp(4))
+        })
+        val times = listOf(0 to tr("بلا وقت", "∞"), 3 to "3 min", 5 to "5 min", 10 to "10 min", 15 to "15 min", 30 to "30 min", 60 to "60 min")
+        val timeRows = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        times.forEach { (mins, title) ->
+            timeRows.addView(smallButton(title, if (timeMinutes == mins) GREEN else CARD_ALT) {
+                timeMinutes = mins; saveSettings(); settingsScreen()
+            })
+        }
+        root.addView(timeRows)
+
+        root.addView(label(tr("تصميم القطع", "Piece design"), 13f, DIM, true).apply {
+            gravity = Gravity.START; setPadding(0, dp(12), 0, dp(4))
+        })
+        val skinLabels = arrayOf(tr("كلاسيكي", "Classic"), tr("معدني", "Metal"), tr("ذهبي", "Royal"), tr("بسيط", "Minimal"))
+        val skinRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        skinLabels.forEachIndexed { i, title ->
+            skinRow.addView(smallButton(title, if (pieceStyle == i) GREEN else CARD_ALT) {
+                pieceStyle = i; saveSettings(); settingsScreen()
+            })
+        }
+        root.addView(skinRow)
+
+        root.addView(label(tr("ألوان الرقعة — 10 ثيمات", "Board colors — 10 themes"), 13f, DIM, true).apply {
+            gravity = Gravity.START; setPadding(0, dp(12), 0, dp(4))
+        })
+        for (r in 0..1) {
+            val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (c in 0..4) {
+                val index = r * 5 + c
+                val colors = themes[index]
+                val swatch = View(this).apply {
+                    background = GradientDrawable().apply {
+                        setColors(intArrayOf(colors[0], colors[1]))
+                        orientation = GradientDrawable.Orientation.TL_BR
+                        cornerRadius = dp(12).toFloat()
+                        setStroke(dp(if (index == boardTheme) 3 else 1), if (index == boardTheme) GREEN else 0xFF59646A.toInt())
+                    }
+                    layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                        setMargins(dp(3), dp(4), dp(3), dp(4))
+                    }
+                    setOnClickListener { boardTheme = index; saveSettings(); settingsScreen() }
+                    contentDescription = "Theme ${index + 1}"
+                }
+                line.addView(swatch)
+            }
+            root.addView(line)
+        }
+
+        root.addView(button(tr("حفظ والعودة", "Save & return"), GREEN) { saveSettings(); mainMenu() }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)).apply { setMargins(0, dp(15), 0, dp(5)) }
+        })
+        setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    // -------------------------- Hotspot / Wi-Fi ----------------------------
+    private fun networkIps(): List<String> = try {
+        val all = NetworkInterface.getNetworkInterfaces()
+        val result = ArrayList<String>()
+        while (all.hasMoreElements()) {
+            val network = all.nextElement()
+            val addresses = network.inetAddresses
+            while (addresses.hasMoreElements()) {
+                val address = addresses.nextElement()
+                if (address is Inet4Address && !address.isLoopbackAddress && !address.isLinkLocalAddress) {
+                    val text = address.hostAddress
+                    if (!text.isNullOrBlank()) result.add(text)
+                }
+            }
+        }
+        result.distinct().sortedByDescending { it.startsWith("192.168.") || it.startsWith("10.") }
+    } catch (_: Exception) { emptyList() }
+
+    private fun waitingScreen(title: String, detail: String, ip: String? = null) {
+        val root = page().apply { gravity = Gravity.CENTER }
+        root.addView(ProgressBar(this).apply { isIndeterminate = true })
+        root.addView(label(title, 20f, Color.WHITE, true).apply { setPadding(dp(15), dp(18), dp(15), dp(8)) })
+        root.addView(label(detail, 13f, DIM).apply { setPadding(dp(12), dp(5), dp(12), dp(12)) })
+        if (!ip.isNullOrBlank()) {
+            root.addView(label(ip, 18f, GREEN, true).apply { setPadding(dp(8), dp(6), dp(8), dp(12)) })
+            root.addView(horizontal(
+                button(tr("نسخ عنوان IP", "Copy IP address"), BLUE) {
+                    val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Chess host IP", ip))
+                    toast(tr("تم نسخ العنوان", "IP address copied"))
+                }
+            ))
+        }
+        root.addView(button(tr("إلغاء", "Cancel"), RED) {
+            connectAttempt++
+            waitingServer?.let { try { it.close() } catch (_: Exception) {} }
+            waitingServer = null
+            waitingWifiSocket?.let { try { it.close() } catch (_: Exception) {} }
+            waitingWifiSocket = null
+            waitingBluetoothServer?.let { try { it.close() } catch (_: Exception) {} }
+            waitingBluetoothServer = null
+            waitingBluetoothSocket?.let { try { it.close() } catch (_: Exception) {} }
+            waitingBluetoothSocket = null
+            mainMenu()
+        })
+        setContentView(root)
+    }
+
+    private fun hostWifi() {
+        endCurrentSession()
+        val attempt = ++connectAttempt
+        val ips = networkIps()
+        val addressLine = if (ips.isEmpty()) tr(
+            "لم يظهر عنوان IP تلقائياً؛ اعرف عنوان الهاتف من تفاصيل نقطة الاتصال.",
+            "No IP was detected automatically; check the hotspot details for this phone's address."
+        ) else tr("العنوان المتاح:", "Available address:") + "\n" + ips.joinToString("\n")
+        waitingScreen(
+            tr("الغرفة جاهزة — بانتظار اللاعب الثاني", "Room is ready — waiting for player two"),
+            tr("1) فعّل نقطة الاتصال من إعدادات الهاتف.\n2) صِل الهاتف الثاني بهذه الشبكة.\n3) افتح اللعبة لديه واختر (دخول غرفة)، ثم أدخل عنوان المضيف.\nالمنفذ: 55777\n\n", "1) Turn on your phone hotspot.\n2) Connect the second phone to this network.\n3) On that phone choose Join Room and enter the host address.\nPort: 55777\n\n") + addressLine,
+            ips.firstOrNull()
         )
-        Thread {
+        networkExecutor.execute {
+            var server: ServerSocket? = null
             try {
-                val ss = ad.listenUsingRfcommWithServiceRecord("ChessLANPro", uid)
-                closer = { ss.close() }
-                val s = ss.accept()
-                ss.close()
-                connected(Conn(s, s.getInputStream(), s.getOutputStream()), true)
-            } catch (_: Exception) {}
-        }.start()
+                val activeServer = ServerSocket().apply {
+                    reuseAddress = true
+                    soTimeout = 0
+                    bind(InetSocketAddress(55777), 1)
+                }
+                server = activeServer
+                waitingServer = activeServer
+                if (attempt != connectAttempt) {
+                    waitingServer = null
+                    try { activeServer.close() } catch (_: Exception) {}
+                    return@execute
+                }
+                val socket = activeServer.accept()
+                socket.tcpNoDelay = true
+                try { activeServer.close() } catch (_: Exception) {}
+                if (attempt != connectAttempt) { try { socket.close() } catch (_: Exception) {}; return@execute }
+                waitingServer = null
+                val c = Conn(socket, socket.getInputStream(), socket.getOutputStream())
+                runOnUiThread { if (attempt == connectAttempt) startGame(Mode.NETWORK, c, true) else c.close() }
+            } catch (e: Exception) {
+                if (attempt == connectAttempt) runOnUiThread {
+                    waitingServer = null
+                    toast(tr("تعذر فتح الغرفة. تأكد من اتصال الشبكة.", "Could not open the room. Check your network connection."))
+                    mainMenu()
+                }
+            } finally {
+                try { server?.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun joinWifi() {
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(9), dp(18), dp(5))
+        }
+        form.addView(label(tr("اتصل أولاً بنقطة اتصال المضيف، ثم أدخل عنوان IP الظاهر على هاتفه.", "First connect to the host's hotspot, then enter the IP address shown on the host phone."), 12f, DIM).apply {
+            gravity = Gravity.START; setPadding(0, 0, 0, dp(8))
+        })
+        val ipInput = EditText(this).apply {
+            hint = "192.168.43.1"
+            setText("192.168.43.1")
+            textSize = 16f
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        form.addView(ipInput)
+        AlertDialog.Builder(this)
+            .setTitle(tr("دخول غرفة عبر Wi-Fi", "Join Wi-Fi room"))
+            .setView(form)
+            .setPositiveButton(tr("اتصال", "Connect")) { _, _ ->
+                val ip = ipInput.text.toString().trim()
+                if (ip.isBlank() || ip.length > 253 || ip.contains(" ")) {
+                    toast(tr("أدخل عنوان IP أو اسم مضيف صحيحاً", "Enter a valid IP address or host name"))
+                    return@setPositiveButton
+                }
+                endCurrentSession()
+                val attempt = ++connectAttempt
+                waitingScreen(tr("جاري الاتصال بالغرفة...", "Connecting to room..."), ip)
+                networkExecutor.execute {
+                    var socket: Socket? = null
+                    try {
+                        socket = Socket()
+                        waitingWifiSocket = socket
+                        socket.tcpNoDelay = true
+                        socket.connect(InetSocketAddress(ip, 55777), 12000)
+                        waitingWifiSocket = null
+                        val c = Conn(socket, socket.getInputStream(), socket.getOutputStream())
+                        if (attempt == connectAttempt) runOnUiThread {
+                            if (attempt == connectAttempt) startGame(Mode.NETWORK, c, false) else c.close()
+                        } else c.close()
+                    } catch (_: Exception) {
+                        try { socket?.close() } catch (_: Exception) {}
+                        waitingWifiSocket = null
+                        if (attempt == connectAttempt) runOnUiThread {
+                            toast(tr("فشل الاتصال. تأكد من نفس شبكة Wi-Fi وصحة IP وأن المضيف ينتظر.", "Connection failed. Check the same Wi-Fi network, IP address, and that the host is waiting."))
+                            mainMenu()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton(tr("إلغاء", "Cancel"), null)
+            .show()
+    }
+
+    // ---------------------------- Bluetooth play ---------------------------
+    private fun withBluetoothPermission(action: () -> Unit) {
+        if (android.os.Build.VERSION.SDK_INT >= 31 &&
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            pendingBluetoothAction = action
+            requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 731)
+        } else action()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 731) {
+            val action = pendingBluetoothAction
+            pendingBluetoothAction = null
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) action?.invoke()
+            else toast(tr("يلزم السماح بصلاحية البلوتوث للاتصال.", "Bluetooth permission is required to connect."))
+        }
     }
 
     @SuppressLint("MissingPermission")
-    private fun joinBt() {
-        @Suppress("DEPRECATION") val ad = BluetoothAdapter.getDefaultAdapter()
-        if (ad == null || !ad.isEnabled) {
-            toast(t("شغّل البلوتوث أولاً", "Turn Bluetooth on first"))
-            return
+    @Suppress("DEPRECATION")
+    private fun hostBluetooth() = withBluetoothPermission {
+        val adapter = BluetoothAdapter.getDefaultAdapter()
+        if (adapter == null) {
+            toast(tr("هذا الجهاز لا يدعم البلوتوث.", "Bluetooth is not supported on this device."))
+            return@withBluetoothPermission
         }
-        val devs = try {
-            ad.bondedDevices.toList()
-        } catch (_: SecurityException) {
-            toast(t("يرجى منح صلاحية البلوتوث", "Allow Bluetooth permission"))
-            return
+        if (!adapter.isEnabled) {
+            toast(tr("فعّل البلوتوث من إعدادات الهاتف أولاً.", "Turn on Bluetooth in phone settings first."))
+            return@withBluetoothPermission
         }
-        if (devs.isEmpty()) {
-            toast(t("اقرن هاتف صديقك من الإعدادات أولاً", "Pair your friend's phone first"))
-            return
+        endCurrentSession()
+        val attempt = ++connectAttempt
+        waitingScreen(
+            tr("بانتظار اللاعب عبر البلوتوث...", "Waiting for Bluetooth player..."),
+            tr("اقرن الهاتفين من إعدادات البلوتوث أولاً، ثم اختر (انضمام بلوتوث) من الهاتف الثاني.", "Pair both phones in Android Bluetooth settings first, then choose Join Bluetooth on the second phone.")
+        )
+        networkExecutor.execute {
+            var server: BluetoothServerSocket? = null
+            try {
+                val activeServer = adapter.listenUsingRfcommWithServiceRecord("Chess LAN Ultra", bluetoothServiceId)
+                server = activeServer
+                waitingBluetoothServer = activeServer
+                if (attempt != connectAttempt) {
+                    waitingBluetoothServer = null
+                    try { activeServer.close() } catch (_: Exception) {}
+                    return@execute
+                }
+                val socket = activeServer.accept()
+                try { activeServer.close() } catch (_: Exception) {}
+                waitingBluetoothServer = null
+                if (attempt != connectAttempt) {
+                    try { socket.close() } catch (_: Exception) {}
+                    return@execute
+                }
+                val c = Conn(socket, socket.inputStream, socket.outputStream)
+                runOnUiThread { if (attempt == connectAttempt) startGame(Mode.NETWORK, c, true) else c.close() }
+            } catch (_: Exception) {
+                if (attempt == connectAttempt) runOnUiThread {
+                    waitingBluetoothServer = null
+                    toast(tr("تعذر إنشاء اتصال البلوتوث. تحقق من الاقتران.", "Could not create the Bluetooth connection. Check device pairing."))
+                    mainMenu()
+                }
+            } finally {
+                try { server?.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    private fun joinBluetooth() = withBluetoothPermission {
+        val adapter = BluetoothAdapter.getDefaultAdapter()
+        if (adapter == null) {
+            toast(tr("هذا الجهاز لا يدعم البلوتوث.", "Bluetooth is not supported on this device."))
+            return@withBluetoothPermission
+        }
+        if (!adapter.isEnabled) {
+            toast(tr("فعّل البلوتوث من إعدادات الهاتف أولاً.", "Turn on Bluetooth in phone settings first."))
+            return@withBluetoothPermission
+        }
+        val devices: List<BluetoothDevice> = try { adapter.bondedDevices?.toList().orEmpty() } catch (_: SecurityException) { emptyList() }
+        if (devices.isEmpty()) {
+            toast(tr("اقرن هاتف المضيف من إعدادات البلوتوث أولاً.", "Pair the host phone in Bluetooth settings first."))
+            return@withBluetoothPermission
         }
         AlertDialog.Builder(this)
-            .setTitle(t("اختر هاتف المضيف", "Choose Host Phone"))
-            .setItems(devs.map { it.name ?: it.address }.toTypedArray()) { _, i ->
-                waitScreen(t("جاري الاتصال...", "Connecting..."), devs[i].name ?: "")
-                Thread {
+            .setTitle(tr("اختر هاتف المضيف المقترن", "Choose paired host phone"))
+            .setItems(devices.map { it.name ?: it.address }.toTypedArray()) { _, index ->
+                val device = devices[index]
+                endCurrentSession()
+                val attempt = ++connectAttempt
+                waitingScreen(tr("جاري الاتصال عبر البلوتوث...", "Connecting over Bluetooth..."), device.name ?: device.address)
+                networkExecutor.execute {
+                    var socket: BluetoothSocket? = null
                     try {
-                        ad.cancelDiscovery()
-                        val s = devs[i].createRfcommSocketToServiceRecord(uid)
-                        closer = { s.close() }
-                        s.connect()
-                        connected(Conn(s, s.getInputStream(), s.getOutputStream()), false)
+                        socket = device.createRfcommSocketToServiceRecord(bluetoothServiceId)
+                        waitingBluetoothSocket = socket
+                        socket.connect()
+                        waitingBluetoothSocket = null
+                        if (attempt != connectAttempt) {
+                            try { socket.close() } catch (_: Exception) {}
+                            return@execute
+                        }
+                        val c = Conn(socket, socket.inputStream, socket.outputStream)
+                        runOnUiThread { if (attempt == connectAttempt) startGame(Mode.NETWORK, c, false) else c.close() }
                     } catch (_: Exception) {
-                        ui {
-                            toast(t("فشل الاتصال عبر البلوتوث", "Bluetooth connection failed"))
-                            menu()
+                        try { socket?.close() } catch (_: Exception) {}
+                        waitingBluetoothSocket = null
+                        if (attempt == connectAttempt) runOnUiThread {
+                            toast(tr("فشل اتصال البلوتوث. تأكد من الاقتران وأن المضيف ينتظر.", "Bluetooth connection failed. Check pairing and that the host is waiting."))
+                            mainMenu()
                         }
                     }
-                }.start()
-            }.show()
+                }
+            }
+            .setNegativeButton(tr("إلغاء", "Cancel"), null)
+            .show()
     }
 
-    // ==================== Active Game Screen ====================
-    private fun startGame(mine: Boolean?, c: Conn?) {
-        stopTimer()
-        inGame = true
-        val g = Game()
-        val theme = themes[boardTheme.coerceIn(0, themes.size - 1)]
+    // ------------------------------ Game setup -----------------------------
+    private fun startGame(newMode: Mode, conn: Conn?, playerIsWhite: Boolean) {
+        endCurrentSession(closeConnection = connection !== conn)
+        connection = conn
+        mode = newMode
+        myWhite = playerIsWhite
+        game = Game()
+        gameOver = false
+        aiThinking = false
+        whiteSeconds = timeMinutes * 60
+        blackSeconds = timeMinutes * 60
+        val currentSession = sessionId
+        val g = game!!
+        val theme = themes[boardTheme]
 
-        var whiteSec = timeMinutes * 60
-        var blackSec = timeMinutes * 60
-        var done = false
-        var manualFlipped = false
+        val root = page().apply { setPadding(dp(9), dp(5), dp(9), dp(5)) }
+        root.addView(label(tr("CHESS LAN ULTRA", "CHESS LAN ULTRA"), 11f, 0xFF87949A.toInt(), true).apply {
+            setPadding(0, 0, 0, dp(3))
+        })
 
-        fun isTopWhite() = (mine == false) xor manualFlipped
-
-        fun nm(white: Boolean) = when {
-            mine == null -> if (white) t("الأبيض", "White") else t("الأسود", "Black")
-            mine == white -> t("أنت", "You")
-            else -> t("الخصم", "Opponent")
-        }
-
-        fun formatTime(sec: Int): String {
-            if (timeMinutes == 0) return "∞"
-            val m = sec / 60
-            val s = sec % 60
-            return String.format(Locale.US, "%02d:%02d", m, s)
-        }
-
-        fun missing(white: Boolean): String {
-            val order = "qrbnp"
-            val exp = intArrayOf(1, 2, 2, 2, 8)
-            val glyphs = if (white) "\u2655\u2656\u2657\u2658\u2659" else "\u265B\u265C\u265D\u265E\u265F"
-            val sb = StringBuilder()
-            for (i in 0..4) {
-                val ch = if (white) order[i].uppercaseChar() else order[i]
-                var n = 0
-                for (r in 0..7) for (cc in 0..7) if (g.b[r][cc] == ch) n++
-                repeat(maxOf(0, exp[i] - n)) { sb.append(glyphs[i]).append('\uFE0E') }
-            }
-            return sb.toString()
-        }
-
-        val topName = label("", 15f, Color.WHITE, true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
-        val topCap = label("", 15f, 0xFFBDBDBD.toInt())
-        val topClock = label(formatTime(blackSec), 15f, Color.WHITE, true).apply {
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            background = GradientDrawable().apply { setColor(BG); cornerRadius = dp(8).toFloat() }
-        }
-
-        val botName = label("", 15f, Color.WHITE, true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
-        val botCap = label("", 15f, 0xFFBDBDBD.toInt())
-        val botClock = label(formatTime(whiteSec), 15f, Color.WHITE, true).apply {
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            background = GradientDrawable().apply { setColor(BG); cornerRadius = dp(8).toFloat() }
-        }
-
-        val historyView = TextView(this).apply {
-            text = t("بداية المباراة", "Game Started")
-            textSize = 12f
-            setTextColor(DIM)
+        tvHistory = label(tr("بداية المباراة", "Game started"), 11f, DIM).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.START
-            gravity = Gravity.CENTER
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(4), dp(2), dp(4), dp(3))
         }
+        root.addView(tvHistory, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        val st = label("", 15f, Color.WHITE, true).apply {
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = GradientDrawable().apply { setColor(CARD); cornerRadius = dp(12).toFloat() }
+        tvTopName = label("", 13f, Color.WHITE, true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+        tvTopClock = label("", 15f, Color.WHITE, true).apply {
+            setPadding(dp(10), dp(5), dp(10), dp(5)); background = makeBackground(CARD_ALT, 9)
         }
+        val topBar = playerBar(tvTopName!!, tvTopClock!!)
+        root.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply { setMargins(0, dp(2), 0, dp(4)) })
 
-        fun bar(n: TextView, cap: TextView, clk: TextView) = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = GradientDrawable().apply { setColor(CARD2); cornerRadius = dp(12).toFloat() }
-            addView(n, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(cap, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(dp(8), 0, dp(8), 0) })
-            addView(clk)
+        val boardHolder = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            setBackgroundColor(BG)
         }
-
-        lateinit var bv: BoardView
-
-        fun endGameDialog(msg: String) {
-            if (done) return
-            done = true
-            stopTimer()
-            AlertDialog.Builder(this)
-                .setTitle(t("نهاية المباراة", "Game Over"))
-                .setMessage(msg)
-                .setPositiveButton(t("لعب مرة أخرى", "Play Again")) { _, _ ->
-                    c?.send("RESTART")
-                    startGame(mine, c)
-                }
-                .setNegativeButton(t("القائمة الرئيسية", "Main Menu")) { _, _ -> menu() }
-                .setCancelable(false)
-                .show()
-        }
-
-        fun refresh() {
-            val side = g.whiteTurn
-            val chk = g.inCheck(side)
-            val any = g.hasMoves(side)
-            val topW = isTopWhite()
-
-            st.text = when {
-                !any && chk -> t("🏆 كش مات! فاز ${if (side) "الأسود" else "الأبيض"}", "🏆 Checkmate! ${if (side) "Black" else "White"} wins")
-                !any -> t("🤝 تعادل بالجمود", "🤝 Stalemate - Draw")
-                else -> (if (mine == null) (if (side) t("⚪ دور الأبيض", "⚪ White's turn") else t("⚫ دور الأسود", "⚫ Black's turn"))
-                else if (mine == side) t("🟢 دورك الآن", "🟢 Your turn") else t("⏳ دور الخصم", "⏳ Opponent's turn")) +
-                        (if (chk) t(" — كش ملك!", " — CHECK!") else "")
-            }
-
-            topName.text = (if (side == topW) "● " else "") + nm(topW)
-            topName.setTextColor(if (side == topW) GREEN else DIM)
-            botName.text = (if (side != topW) "● " else "") + nm(!topW)
-            botName.setTextColor(if (side != topW) GREEN else DIM)
-
-            topCap.text = missing(!topW)
-            botCap.text = missing(topW)
-
-            topClock.text = formatTime(if (topW) whiteSec else blackSec)
-            botClock.text = formatTime(if (!topW) whiteSec else blackSec)
-
-            if (g.history.isNotEmpty()) {
-                historyView.text = g.history.takeLast(8).joinToString("  ") { it.notation }
-            } else {
-                historyView.text = t("بداية المباراة", "Game Started")
-            }
-
-            bv.invalidate()
-
-            if (!any && !done) {
-                beep(if (chk) ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD else ToneGenerator.TONE_PROP_ACK)
-                endGameDialog(st.text.toString())
-            }
-        }
-
-        fun showPromotionDialog(isWhite: Boolean, cb: (Char) -> Unit) {
-            val choices = listOf(
-                Triple('Q', if (isWhite) "\u2655\uFE0E" else "\u265B\uFE0E", t("ملكة", "Queen")),
-                Triple('R', if (isWhite) "\u2656\uFE0E" else "\u265C\uFE0E", t("رخ (قلعة)", "Rook")),
-                Triple('B', if (isWhite) "\u2657\uFE0E" else "\u265D\uFE0E", t("فيل", "Bishop")),
-                Triple('N', if (isWhite) "\u2658\uFE0E" else "\u265E\uFE0E", t("حصان", "Knight"))
-            )
-
-            val container = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-                setPadding(dp(12), dp(20), dp(12), dp(20))
-                setBackgroundColor(CARD)
-            }
-
-            val dlg = AlertDialog.Builder(this)
-                .setTitle(t("✨ اختر ترقية البيدق", "✨ Promote Pawn To"))
-                .setView(container)
-                .setCancelable(false)
-                .create()
-
-            choices.forEach { (code, symbol, name) ->
-                val item = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER
-                    setPadding(dp(8), dp(12), dp(8), dp(12))
-                    background = GradientDrawable().apply {
-                        setColor(CARD2)
-                        cornerRadius = dp(12).toFloat()
-                        setStroke(dp(1), GREEN)
-                    }
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        setMargins(dp(4), 0, dp(4), 0)
-                    }
-                    addView(TextView(context).apply {
-                        text = symbol
-                        textSize = 36f
-                        setTextColor(Color.WHITE)
-                        gravity = Gravity.CENTER
-                    })
-                    addView(TextView(context).apply {
-                        text = name
-                        textSize = 12f
-                        setTextColor(DIM)
-                        gravity = Gravity.CENTER
-                    })
-                    setOnClickListener {
-                        beep(ToneGenerator.TONE_PROP_ACK)
-                        dlg.dismiss()
-                        cb(code)
-                    }
-                }
-                container.addView(item)
-            }
-            dlg.show()
-        }
-
-        bv = BoardView(this, g, mine, { m ->
-            c?.send("M ${m.fr} ${m.fc} ${m.tr} ${m.tc} ${m.promo}")
-            beep(ToneGenerator.TONE_PROP_BEEP)
-            buzz()
-            refresh()
-        }, { isWhite, cb -> showPromotionDialog(isWhite, cb) }).apply {
-            lightColor = theme[0]
-            darkColor = theme[1]
-            showCoords = coordShow
-            showLastMove = moveHighlight
-            showLegalMoves = legalShow
+        val bView = BoardView(this, g, if (newMode == Mode.LOCAL) null else playerIsWhite,
+            onMove = { move -> handleHumanMove(move) },
+            onPromotion = { white, callback -> showPromotionDialog(white, callback) }
+        ).apply {
+            lightSquare = theme[0]
+            darkSquare = theme[1]
+            highlightColor = (theme[2] and 0x00FFFFFF) or 0x66000000
+            showCoordinates = showCoords
+            showLastMove = showLastMove
+            showLegalMoves = showLegalMoves
             pieceStyle = this@MainActivity.pieceStyle
+            flipped = newMode == Mode.NETWORK && !playerIsWhite && autoFlip
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
         }
+        board = bView
+        boardHolder.addView(bView)
+        root.addView(boardHolder)
 
-        if (timeMinutes > 0) {
-            timerRunnable = object : Runnable {
-                override fun run() {
-                    if (!inGame || done) return
-                    if (g.whiteTurn) {
-                        whiteSec--
-                        if (whiteSec <= 0) {
-                            whiteSec = 0
-                            refresh()
-                            endGameDialog(t("⏱️ انتهى وقت الأبيض! فاز الأسود", "⏱️ White ran out of time! Black wins"))
-                            return
-                        }
-                    } else {
-                        blackSec--
-                        if (blackSec <= 0) {
-                            blackSec = 0
-                            refresh()
-                            endGameDialog(t("⏱️ انتهى وقت الأسود! فاز الأبيض", "⏱️ Black ran out of time! White wins"))
-                            return
-                        }
-                    }
-                    val topW = isTopWhite()
-                    topClock.text = formatTime(if (topW) whiteSec else blackSec)
-                    botClock.text = formatTime(if (!topW) whiteSec else blackSec)
-                    timerHandler.postDelayed(this, 1000)
+        tvBottomName = label("", 13f, Color.WHITE, true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+        tvBottomClock = label("", 15f, Color.WHITE, true).apply {
+            setPadding(dp(10), dp(5), dp(10), dp(5)); background = makeBackground(CARD_ALT, 9)
+        }
+        root.addView(playerBar(tvBottomName!!, tvBottomClock!!), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply {
+            setMargins(0, dp(4), 0, dp(3))
+        })
+
+        tvStatus = label("", 13f, Color.WHITE, true).apply {
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            background = makeBackground(CARD, 12)
+            maxLines = 2
+        }
+        root.addView(tvStatus, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            setMargins(0, dp(2), 0, dp(4))
+        })
+
+        val controls = when (newMode) {
+            Mode.LOCAL -> horizontal(
+                smallButton(tr("تراجع", "Undo"), CARD_ALT) { undoMoves(1) },
+                smallButton(tr("قلب", "Flip"), CARD_ALT) { flipBoard() },
+                smallButton(tr("جديد", "New"), BLUE) { confirmNewGame() },
+                smallButton(tr("القائمة", "Menu"), RED) { confirmExit() }
+            )
+            Mode.AI -> horizontal(
+                smallButton(tr("تراجع", "Undo"), CARD_ALT) { undoMoves(2) },
+                smallButton(tr("تلميح", "Hint"), GOLD) { requestHint() },
+                smallButton(tr("قلب", "Flip"), CARD_ALT) { flipBoard() },
+                smallButton(tr("استسلام", "Resign"), RED) { resign() }
+            )
+            Mode.NETWORK -> horizontal(
+                smallButton(tr("قلب", "Flip"), CARD_ALT) { flipBoard() },
+                smallButton(tr("معلومات الغرفة", "Room info"), BLUE) { showRoomInfo() },
+                smallButton(tr("استسلام", "Resign"), RED) { resign() },
+                smallButton(tr("القائمة", "Menu"), CARD_ALT) { confirmExit() }
+            )
+        }
+        root.addView(controls)
+        setContentView(root)
+
+        refreshGame()
+        startClock()
+        if (conn != null) setupNetworkListener(conn, currentSession, g)
+        if (newMode == Mode.AI && !g.whiteTurn) requestAiMove()
+    }
+
+    private fun playerBar(name: TextView, clock: TextView) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(12), dp(4), dp(12), dp(4))
+        background = makeBackground(CARD_ALT, 11)
+        addView(name, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        addView(clock)
+    }
+
+    private fun showPromotionDialog(white: Boolean, callback: (Char) -> Unit) {
+        val choices = arrayOf('Q', 'R', 'B', 'N')
+        val symbols = if (white) arrayOf("♕", "♖", "♗", "♘") else arrayOf("♛", "♜", "♝", "♞")
+        val names = arrayOf(tr("ملكة", "Queen"), tr("قلعة", "Rook"), tr("فيل", "Bishop"), tr("حصان", "Knight"))
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(15), dp(8), dp(15))
+        }
+        val dialog = AlertDialog.Builder(this).setTitle(tr("ترقية البيدق — اختر القطعة", "Pawn promotion — choose a piece"))
+            .setView(box).setCancelable(false).create()
+        choices.forEachIndexed { index, piece ->
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(5), dp(8), dp(5), dp(8))
+                background = makeBackground(CARD_ALT, 12, GREEN)
+                layoutParams = LinearLayout.LayoutParams(0, dp(95), 1f).apply { setMargins(dp(3), 0, dp(3), 0) }
+                addView(label(symbols[index], 34f, Color.WHITE, true))
+                addView(label(names[index], 10f, DIM))
+                setOnClickListener { dialog.dismiss(); callback(piece) }
+            }
+            box.addView(item)
+        }
+        dialog.show()
+    }
+
+    // ----------------------------- Game actions ----------------------------
+    private fun handleHumanMove(move: Move) {
+        val g = game ?: return
+        if (gameOver || aiThinking) return
+        if (mode == Mode.NETWORK && g.whiteTurn != myWhite) return
+        if (mode == Mode.AI && g.whiteTurn != myWhite) return
+        commitMove(move, local = true)
+        if (mode == Mode.AI && !gameOver && g.whiteTurn != myWhite) requestAiMove()
+    }
+
+    private fun commitMove(move: Move, local: Boolean) {
+        val g = game ?: return
+        if (gameOver || !g.play(move)) {
+            if (local) toast(tr("هذه النقلة غير قانونية", "That move is not legal"))
+            return
+        }
+        board?.refreshBoard()
+        playFeedback()
+        if (local && mode == Mode.NETWORK) {
+            connection?.send("M ${move.fr} ${move.fc} ${move.tr} ${move.tc} ${move.promo.uppercaseChar()}")
+        }
+        refreshGame()
+    }
+
+    private fun undoMoves(count: Int) {
+        val g = game ?: return
+        if (mode == Mode.NETWORK) {
+            toast(tr("التراجع غير متاح في اللعب الشبكي حتى لا تختلف الرقعتان.", "Undo is disabled online to keep both boards synchronized."))
+            return
+        }
+        stopClock()
+        var changed = false
+        repeat(count) { if (g.undo()) changed = true }
+        if (changed) {
+            sessionId++ // invalidate an AI calculation that may still be running
+            aiThinking = false
+            gameOver = false
+            board?.refreshBoard()
+            refreshGame()
+        }
+        startClock()
+    }
+
+    private fun flipBoard() {
+        board?.let { it.flipped = !it.flipped }
+    }
+
+    private fun confirmNewGame() {
+        AlertDialog.Builder(this)
+            .setTitle(tr("بدء مباراة جديدة؟", "Start a new game?"))
+            .setPositiveButton(tr("ابدأ", "Start")) { _, _ -> startGame(Mode.LOCAL, null, true) }
+            .setNegativeButton(tr("إلغاء", "Cancel"), null)
+            .show()
+    }
+
+    private fun confirmExit() {
+        AlertDialog.Builder(this)
+            .setTitle(tr("إنهاء المباراة؟", "Leave this match?"))
+            .setPositiveButton(tr("القائمة", "Menu")) { _, _ -> mainMenu() }
+            .setNegativeButton(tr("متابعة", "Continue"), null)
+            .show()
+    }
+
+    private fun resign() {
+        if (gameOver) return
+        AlertDialog.Builder(this)
+            .setTitle(tr("تأكيد الاستسلام", "Confirm resignation"))
+            .setMessage(tr("هل تريد إنهاء المباراة بالاستسلام؟", "Do you want to resign this game?"))
+            .setPositiveButton(tr("استسلام", "Resign")) { _, _ ->
+                if (mode == Mode.NETWORK) connection?.send("RESIGN")
+                showGameOver(tr("لقد استسلمت. انتهت المباراة.", "You resigned. Game over."))
+            }
+            .setNegativeButton(tr("إلغاء", "Cancel"), null)
+            .show()
+    }
+
+    private fun showRoomInfo() {
+        AlertDialog.Builder(this)
+            .setTitle(tr("معلومات الاتصال", "Connection information"))
+            .setMessage(tr("اللعب عبر Wi-Fi/نقطة الاتصال يعمل على المنفذ 55777. ويمكن اللعب عبر البلوتوث بعد اقتران الهاتفين من إعدادات النظام.", "Hotspot/Wi-Fi uses TCP port 55777. Bluetooth play is also available after pairing both phones in system settings."))
+            .setPositiveButton("OK", null)
+            .show()
+    }
+
+    private fun requestHint() {
+        val g = game ?: return
+        if (mode != Mode.AI || gameOver || aiThinking || g.whiteTurn != myWhite) return
+        val token = sessionId
+        val expectedPly = g.history.size
+        val copy = g.searchCopy()
+        toast(tr("أبحث عن أفضل نقلة...", "Searching for a good move..."))
+        aiExecutor.execute {
+            val best = ChessAI.chooseMove(copy, max(1, aiLevel))
+            runOnUiThread {
+                if (token == sessionId && game === g && !gameOver && g.history.size == expectedPly && g.whiteTurn == myWhite) {
+                    board?.showHint(best)
+                    if (best == null) toast(tr("لا توجد نقلات متاحة", "No legal moves"))
+                    else toast(tr("التلميح: ${square(best.fr, best.fc)} ← ${square(best.tr, best.tc)}", "Hint: ${square(best.fr, best.fc)} → ${square(best.tr, best.tc)}"))
                 }
             }
-            timerHandler.postDelayed(timerRunnable!!, 1000)
+        }
+    }
+
+    private fun square(r: Int, c: Int) = "${('a' + c)}${8 - r}"
+
+    private fun requestAiMove() {
+        val g = game ?: return
+        if (mode != Mode.AI || gameOver || aiThinking || g.whiteTurn == myWhite) return
+        aiThinking = true
+        refreshGame()
+        val token = sessionId
+        val copy = g.searchCopy()
+        val level = aiLevel
+        aiExecutor.execute {
+            val best = ChessAI.chooseMove(copy, level)
+            runOnUiThread {
+                if (token != sessionId || game !== g || gameOver) return@runOnUiThread
+                aiThinking = false
+                if (best != null) commitMove(best, local = false) else refreshGame()
+            }
+        }
+    }
+
+    // ------------------------------- Status ---------------------------------
+    private fun refreshGame() {
+        val g = game ?: return
+        val legal = g.allLegalMoves()
+        val check = g.inCheck(g.whiteTurn)
+        val whiteAtBottom = if (mode == Mode.NETWORK && autoFlip) myWhite else true
+        val topWhite = !whiteAtBottom
+        val sideText = when {
+            legal.isEmpty() && check -> tr("كش مات", "Checkmate")
+            legal.isEmpty() -> tr("تعادل بالجمود", "Stalemate")
+            g.isThreefold() -> tr("تعادل بتكرار الوضعية", "Draw by threefold repetition")
+            g.isFiftyMoveDraw() -> tr("تعادل بقاعدة الخمسين نقلة", "Draw by fifty-move rule")
+            g.isInsufficientMaterial() -> tr("تعادل لعدم كفاية القطع", "Draw by insufficient material")
+            else -> {
+                val turn = if (g.whiteTurn) tr("الأبيض", "White") else tr("الأسود", "Black")
+                val who = when {
+                    mode == Mode.LOCAL -> tr("دور $turn", "$turn to move")
+                    g.whiteTurn == myWhite -> tr("دورك الآن", "Your turn")
+                    mode == Mode.AI -> tr("الكمبيوتر يفكر...", "Computer is thinking...")
+                    else -> tr("دور الخصم", "Opponent's turn")
+                }
+                who + if (check) tr(" — كش!", " — Check!") else ""
+            }
         }
 
-        // Network Listener (Fixed promo reference)
-        c?.listen({ line ->
-            val parts = line.trim().split(" ")
-            if (parts.isEmpty()) return@listen
-            ui {
+        tvStatus?.text = sideText
+        tvTopName?.text = (if (g.whiteTurn == topWhite) "● " else "") +
+            if (mode == Mode.LOCAL) if (topWhite) tr("الأبيض", "White") else tr("الأسود", "Black")
+            else if (topWhite == myWhite) tr("أنت", "You") else if (mode == Mode.AI) tr("الكمبيوتر", "Computer") else tr("الخصم", "Opponent")
+        tvBottomName?.text = (if (g.whiteTurn != topWhite) "● " else "") +
+            if (mode == Mode.LOCAL) if (!topWhite) tr("الأبيض", "White") else tr("الأسود", "Black")
+            else if (!topWhite == myWhite) tr("أنت", "You") else if (mode == Mode.AI) tr("الكمبيوتر", "Computer") else tr("الخصم", "Opponent")
+        tvTopName?.setTextColor(if (g.whiteTurn == topWhite) GREEN else DIM)
+        tvBottomName?.setTextColor(if (g.whiteTurn != topWhite) GREEN else DIM)
+        tvTopClock?.text = formatClock(if (topWhite) whiteSeconds else blackSeconds)
+        tvBottomClock?.text = formatClock(if (!topWhite) whiteSeconds else blackSeconds)
+        tvHistory?.text = if (g.history.isEmpty()) tr("بداية المباراة", "Game started") else
+            g.history.takeLast(10).joinToString("   ") { it.notation }
+        board?.invalidate()
+
+        if (!gameOver) {
+            when {
+                legal.isEmpty() && check -> showGameOver(if (g.whiteTurn) tr("كش مات — فاز الأسود", "Checkmate — Black wins") else tr("كش مات — فاز الأبيض", "Checkmate — White wins"))
+                legal.isEmpty() -> showGameOver(tr("تعادل — جمود", "Draw — stalemate"))
+                g.isThreefold() -> showGameOver(tr("تعادل — تكررت الوضعية ثلاث مرات", "Draw — threefold repetition"))
+                g.isFiftyMoveDraw() -> showGameOver(tr("تعادل — قاعدة الخمسين نقلة", "Draw — fifty-move rule"))
+                g.isInsufficientMaterial() -> showGameOver(tr("تعادل — لا توجد قطع كافية للمات", "Draw — insufficient mating material"))
+            }
+        }
+    }
+
+    private fun formatClock(seconds: Int): String {
+        if (timeMinutes == 0) return "∞"
+        return String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60)
+    }
+
+    private fun showGameOver(message: String) {
+        if (gameOver) return
+        gameOver = true
+        stopClock()
+        AlertDialog.Builder(this)
+            .setTitle(tr("انتهت المباراة", "Game over"))
+            .setMessage(message)
+            .setCancelable(false)
+            .setPositiveButton(tr("مباراة جديدة", "New game")) { _, _ ->
+                when (mode) {
+                    Mode.LOCAL -> startGame(Mode.LOCAL, null, true)
+                    Mode.AI -> startGame(Mode.AI, null, true)
+                    Mode.NETWORK -> mainMenu()
+                }
+            }
+            .setNegativeButton(tr("القائمة الرئيسية", "Main menu")) { _, _ -> mainMenu() }
+            .show()
+    }
+
+    private fun startClock() {
+        stopClock()
+        if (timeMinutes <= 0) return
+        lastTick = SystemClock.elapsedRealtime()
+        val token = sessionId
+        timerRunnable = object : Runnable {
+            override fun run() {
+                if (token != sessionId || gameOver || game == null) return
+                val now = SystemClock.elapsedRealtime()
+                val elapsed = ((now - lastTick) / 1000L).toInt().coerceAtLeast(1)
+                if (now - lastTick >= 1000L) {
+                    lastTick += elapsed * 1000L
+                    val g = game ?: return
+                    if (g.whiteTurn) whiteSeconds = max(0, whiteSeconds - elapsed)
+                    else blackSeconds = max(0, blackSeconds - elapsed)
+                    // Refresh clock labels without recalculating the full legal move list.
+                    val whiteBottom = !(mode == Mode.NETWORK && autoFlip && !myWhite)
+                    tvTopClock?.text = formatClock(if (whiteBottom) blackSeconds else whiteSeconds)
+                    tvBottomClock?.text = formatClock(if (whiteBottom) whiteSeconds else blackSeconds)
+                    val expired = if (g.whiteTurn) whiteSeconds <= 0 else blackSeconds <= 0
+                    if (expired) {
+                        val winner = if (g.whiteTurn) tr("الأسود", "Black") else tr("الأبيض", "White")
+                        if (mode == Mode.NETWORK) connection?.send("TIMEOUT")
+                        showGameOver(tr("انتهى الوقت — فاز $winner", "$winner wins on time"))
+                        return
+                    }
+                }
+                uiHandler.postDelayed(this, 250L)
+            }
+        }
+        uiHandler.postDelayed(timerRunnable!!, 250L)
+    }
+
+    private fun stopClock() {
+        timerRunnable?.let { uiHandler.removeCallbacks(it) }
+        timerRunnable = null
+    }
+
+    // ------------------------------- Network -------------------------------
+    private fun setupNetworkListener(c: Conn, token: Int, expectedGame: Game) {
+        c.listen({ line ->
+            val parts = line.trim().split(Regex("\\s+"))
+            runOnUiThread {
+                if (token != sessionId || game !== expectedGame || gameOver || parts.isEmpty()) return@runOnUiThread
                 when (parts[0]) {
-                    "M" -> if (parts.size >= 5) {
-                        val fr = parts[1].toIntOrNull() ?: return@ui
-                        val fc = parts[2].toIntOrNull() ?: return@ui
-                        val tr = parts[3].toIntOrNull() ?: return@ui
-                        val tc = parts[4].toIntOrNull() ?: return@ui
-                        val promotionPiece: Char = if (parts.size >= 6 && parts[5].isNotEmpty()) parts[5][0] else 'Q'
-                        bv.play(Move(fr, fc, tr, tc, promotionPiece), promotionPiece)
-                        beep(ToneGenerator.TONE_PROP_BEEP2)
-                        buzz()
-                        refresh()
-                    }
-                    "UNDO" -> {
-                        if (g.undo()) {
-                            bv.resetState()
-                            refresh()
-                            toast(t("تم التراجع عن النقلة", "Move undone"))
+                    "M" -> {
+                        if (parts.size != 6) return@runOnUiThread
+                        val fr = parts[1].toIntOrNull() ?: return@runOnUiThread
+                        val fc = parts[2].toIntOrNull() ?: return@runOnUiThread
+                        val tr = parts[3].toIntOrNull() ?: return@runOnUiThread
+                        val tc = parts[4].toIntOrNull() ?: return@runOnUiThread
+                        val promo = parts[5].firstOrNull()?.uppercaseChar() ?: 'Q'
+                        if (expectedGame.whiteTurn == myWhite) return@runOnUiThread
+                        if (!expectedGame.play(Move(fr, fc, tr, tc, promo))) {
+                            toast(tr("وصلت نقلة غير صالحة من الطرف الآخر", "Received an invalid move from the other player"))
+                            return@runOnUiThread
                         }
+                        board?.refreshBoard()
+                        playFeedback()
+                        refreshGame()
                     }
-                    "RESIGN" -> {
-                        endGameDialog(t("🏳️ استسلم الخصم! أنت الفائز", "🏳️ Opponent resigned! You win"))
-                    }
-                    "RESTART" -> {
-                        startGame(mine, c)
-                    }
+                    "RESIGN" -> showGameOver(tr("استسلم الخصم — أنت الفائز", "Opponent resigned — you win"))
+                    "TIMEOUT" -> showGameOver(tr("انتهى وقت الخصم — أنت الفائز", "Opponent ran out of time — you win"))
                 }
             }
         }, {
-            ui {
-                if (inGame && !done) {
-                    toast(t("انقطع الاتصال بالخصم", "Connection to opponent lost"))
+            runOnUiThread {
+                if (token == sessionId && !gameOver) {
+                    stopClock()
+                    toast(tr("انقطع الاتصال باللاعب الآخر", "Connection to the other player was lost"))
+                    tvStatus?.text = tr("انقطع الاتصال — يمكنك العودة للقائمة", "Connection lost — return to menu")
                 }
             }
         })
+    }
 
-        val l = page().apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+    private fun playFeedback() {
+        if (soundEnabled) {
+            try {
+                val tone = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 35)
+                tone.startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 60)
+                uiHandler.postDelayed({ try { tone.release() } catch (_: Exception) {} }, 100L)
+            } catch (_: Exception) {}
         }
-        val mw = LinearLayout.LayoutParams.MATCH_PARENT
-        val wc = LinearLayout.LayoutParams.WRAP_CONTENT
-        fun lp() = LinearLayout.LayoutParams(mw, wc).apply { setMargins(0, dp(4), 0, dp(4)) }
-
-        l.addView(historyView, lp())
-        l.addView(bar(topName, topCap, topClock), lp())
-        l.addView(bv, LinearLayout.LayoutParams(mw, wc))
-        l.addView(bar(botName, botCap, botClock), lp())
-        l.addView(st, lp())
-
-        l.addView(row(
-            smallBtn(t("🏠 القائمة", "🏠 Menu"), GRAY) { menu() },
-            smallBtn(t("
+        if (vibrationEnabled) {
+            try {
+                val vibrator = getSystemService(VIBRATOR_SERVICE) as Vibrator
+                if (android.os.Build.VERSION.SDK_INT >= 26) vibrator.vibrate(VibrationEffect.createOneShot(22, VibrationEffect.DEFAULT_AMPLITUDE))
+                else @Suppress("DEPRECATION") vibrator.vibrate(22)
+            } catch (_: Exception) {}
+        }
+    }
+}
